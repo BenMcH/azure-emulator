@@ -10,12 +10,12 @@ the container to clear all data. No Azure subscription is required.
 
 ## Quick start
 
-Start all endpoints on loopback with the public Linux x86-64 image. An offline archive is also available from [release 0.1](https://github.com/BenMcH/azure-emulator/releases/tag/0.1).
+Start all endpoints on loopback with the public Linux x86-64 image. An offline archive is also available from [release 0.2](https://github.com/BenMcH/azure-emulator/releases/tag/0.2).
 
 ```sh
-docker pull ghcr.io/benmch/azure-emulator:0.1
+docker pull ghcr.io/benmch/azure-emulator:0.2
 docker run --rm -p 127.0.0.1:5672:5672 -p 127.0.0.1:8081:8081 -p 127.0.0.1:8443:8443 \
-  -p 127.0.0.1:10000-10003:10000-10003 -p 127.0.0.1:18082:18082 ghcr.io/benmch/azure-emulator:0.1
+  -p 127.0.0.1:10000-10003:10000-10003 -p 127.0.0.1:18082:18082 ghcr.io/benmch/azure-emulator:0.2
 ```
 
 Try the [Cosmos Python example](#cosmos-db-for-nosql) below or open a service
@@ -30,14 +30,16 @@ independent project with no Microsoft affiliation.
 
 Commit [emulator.conf](emulator.conf) next to [compose.yaml](compose.yaml).
 Compose mounts the file read-only. The Blood process reads it once at startup.
-This requires a build from this checkout. Release 0.1 predates file support.
+Release 0.2 and later include configuration file support.
 
 ```sh
-./packaging/image.sh
 docker compose up -d
 # Run your tests here
 docker compose down
 ```
+
+Build the local image first with `./packaging/image.sh` when working from a
+checkout.
 
 For a project that uses just Service Bus, Blob Storage and Cosmos, the entire
 configuration can be as small as this. Blob includes Data Lake Gen2.
@@ -100,7 +102,7 @@ one language or all three. The runner starts a disposable container on temporary
 ports and cleans up afterwards.
 
 ```sh
-IMAGE=ghcr.io/benmch/azure-emulator:0.1 examples/scripts/run-against-emulator.sh all
+IMAGE=ghcr.io/benmch/azure-emulator:0.2 examples/scripts/run-against-emulator.sh all
 ```
 
 See the [compatibility matrix](examples/README.md#compatibility-matrix) for
