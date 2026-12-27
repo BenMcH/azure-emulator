@@ -1123,7 +1123,7 @@ pub fn run(listener: i32, mut poll: std.sys.Poller, mut s: Server) -> std.sys.Io
 
 pub fn serve(host_bits: u32, port: u16) needs { std.sys.Poll, std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
     let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(host_bits), port)
-    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true })? 
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true })?
     let blocked: Option<std.sys.IoError> = try {
         std.sys.Net.set_nonblocking(listener, true)?
         .None

@@ -492,4 +492,3 @@ pub fn render_http_response(resp: HttpResponse, head: bool) -> std.bytes.Bytes n
     }
     out
 }
-

@@ -34,7 +34,7 @@ independent project with no Microsoft affiliation.
 | [Service Bus (AMQP)](servicebus/README.md) | `sb://localhost:5672` | `SERVICEBUS_HOST`, `SERVICEBUS_PORT` |
 | [Cosmos DB for NoSQL](cosmos/README.md) | `http://127.0.0.1:8081` | `COSMOS_HOST`, `COSMOS_PORT` |
 | [Key Vault Secrets](keyvault/README.md) | `https://127.0.0.1:8443` | `KEYVAULT_HOST`, `KEYVAULT_PORT` |
-| Blob and Data Lake | `http://127.0.0.1:10000/<account>` | `BLOB_HOST`, `BLOB_PORT` |
+| [Blob and Data Lake](blob/README.md) | `http://127.0.0.1:10000/<account>` | `BLOB_HOST`, `BLOB_PORT` |
 | [Queue Storage](queues/README.md) | `http://127.0.0.1:10001/<account>` | `QUEUES_HOST`, `QUEUES_PORT` |
 | [Table Storage](tables/README.md) | `http://127.0.0.1:10002/<account>` | `TABLES_HOST`, `TABLES_PORT` |
 | [Azure Files](files/README.md) | `http://127.0.0.1:10003/<account>` | `FILES_HOST`, `FILES_PORT` |
@@ -93,7 +93,7 @@ and pytest in a local Python 3.12 environment.
 | Cosmos DB for NoSQL | `make run-cosmos` | `make test-cosmos` |
 | Key Vault | `make run-keyvault` | `make test-keyvault` |
 | App Configuration | `make run-appconfig` | `make test-appconfig` |
-| Blob and Data Lake | `make run-blob` | `make test-blob` |
+| [Blob and Data Lake](blob/README.md) | `make run-blob` | `make test-blob` |
 | Queue Storage | `make run-queues` | `make test-queues` |
 | Table Storage | `make run-tables` | `make test-tables` |
 | Azure Files | `make run-files` | `make test-files` |
