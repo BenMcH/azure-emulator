@@ -1,4 +1,4 @@
-<img src="assets/icon.svg" width="64" height="64" alt="">
+<img src="assets/cloud-falcon.png" width="192" alt="Azure Emulator cloud falcon">
 
 # Azure Emulator
 
