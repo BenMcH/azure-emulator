@@ -1,0 +1,13 @@
+services:
+  emulator:
+    image: ${AZURE_EMULATOR_IMAGE:-azure-emulator:local}
+    stop_grace_period: 1s
+    environment:
+      AZURE_EMULATOR_CONFIG: /config/emulator.conf
+    volumes:
+      - ./emulator.conf:/config/emulator.conf:ro
+    ports:
+      - "127.0.0.1:${EMULATOR_SERVICEBUS_PORT:-5672}:5672"
+      - "127.0.0.1:${EMULATOR_KEYVAULT_PORT:-8443}:8443"
+      - "127.0.0.1:${EMULATOR_BLOB_PORT:-10000}:10000"
+      - "127.0.0.1:${EMULATOR_COSMOS_PORT:-8081}:8081"
