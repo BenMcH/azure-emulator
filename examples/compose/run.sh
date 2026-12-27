@@ -4,11 +4,11 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-export AZURE_EMULATOR_IMAGE="${AZURE_EMULATOR_IMAGE:-azure-emulator:local}"
+export AZURE_EMULATOR_IMAGE="${AZURE_EMULATOR_IMAGE:-${IMAGE:-azure-emulator:local}}"
 export COMPOSE_PROJECT_NAME="${COMPOSE_PROJECT_NAME:-azure-emulator-compose-example-$$}"
 
 if ! docker image inspect "$AZURE_EMULATOR_IMAGE" >/dev/null 2>&1; then
-    echo "error: $AZURE_EMULATOR_IMAGE is not available. Build it with ./packaging/image.sh or set AZURE_EMULATOR_IMAGE." >&2
+    echo "error: $AZURE_EMULATOR_IMAGE is not available. Build it with ./packaging/image.sh or set AZURE_EMULATOR_IMAGE (or IMAGE)." >&2
     exit 1
 fi
 
