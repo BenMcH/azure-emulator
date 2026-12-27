@@ -1,0 +1,877 @@
+namespace appconfig
+
+/// A tag key and value, kept in insertion order and rendered sorted.
+pub struct Tag {
+    name: str,
+    value: str,
+}
+
+/// One revision of an App Configuration key-value.
+pub struct KeyValue {
+    key: str,
+    label: str
+    value: str
+    has_value: bool
+    content_type: str
+    description: str
+    tags: Vec<Tag>
+    locked: bool
+    etag: str
+    last_modified_ns: i64
+}
+
+/// Values supplied by a PUT /kv/{key} request.
+pub struct KeyValueInput {
+    key: str
+    label: str
+    value: str
+    has_value: bool
+    content_type: str
+    description: str
+    tags: Vec<Tag>
+}
+
+/// One snapshot filter (OR across filters, AND within a filter's tags).
+pub struct SnapshotFilter {
+    key: str
+    label: str
+    has_label: bool
+    tags: Vec<str>
+}
+
+/// A point-in-time snapshot of matching key-values.
+pub struct Snapshot {
+    name: str
+    status: str
+    filters: Vec<SnapshotFilter>
+    composition_type: str
+    created_ns: i64
+    expires_ns: i64
+    retention_period: u64
+    size: u64
+    items_count: u64
+    tags: Vec<Tag>
+    description: str
+    etag: str
+    items: Vec<KeyValue>
+}
+
+/// A REST problem returned by the emulator.
+pub struct ApiError {
+    status: u16
+    title: str
+    name: str
+    detail: str
+}
+
+/// All data-plane state, lost when the process exits.
+pub struct Store {
+    items: Vec<KeyValue>
+    revisions: Vec<KeyValue>
+    snapshots: Vec<Snapshot>
+    seq: u64
+}
+
+pub fn api_error(status: u16, title: str, name: str, detail: str) -> ApiError {
+    ApiError { status: status, title: title.clone(), name: name.clone(), detail: detail.clone() }
+}
+
+pub fn bad_request(detail: str) -> ApiError {
+    api_error(400, "Bad Request", "request", detail)
+}
+
+pub fn not_found() -> ApiError {
+    api_error(404, "Not Found", "key", "The key-value was not found.")
+}
+
+pub fn locked_error() -> ApiError {
+    api_error(409, "Conflict", "key", "The key-value is read-only. Unlock it before modifying it.")
+}
+
+pub fn precondition_failed() -> ApiError {
+    api_error(412, "Precondition Failed", "etag", "The condition specified using HTTP conditional header(s) is not met.")
+}
+
+pub fn Store.new() -> Store {
+    Store { items: Vec.new(), revisions: Vec.new(), snapshots: Vec.new(), seq: 0 }
+}
+
+pub fn copy_tag(t: Tag) -> Tag {
+    Tag { name: t.name.clone(), value: t.value.clone() }
+}
+
+pub fn copy_tags(tags: Vec<Tag>) -> Vec<Tag> {
+    let out = Vec.with_capacity(tags.len())
+    for t in tags {
+        out.push(copy_tag(t))
+    }
+    out
+}
+
+pub fn clone_kv(kv: KeyValue) -> KeyValue {
+    KeyValue {
+        key: kv.key.clone(),
+        label: kv.label.clone(),
+        value: kv.value.clone(),
+        has_value: kv.has_value,
+        content_type: kv.content_type.clone(),
+        description: kv.description.clone(),
+        tags: copy_tags(kv.tags),
+        locked: kv.locked,
+        etag: kv.etag.clone(),
+        last_modified_ns: kv.last_modified_ns,
+    }
+}
+
+pub fn validate_key(key: str) -> bool fails { ApiError } {
+    if key.len() == 0 {
+        fail bad_request("The key must not be empty.")
+    }
+    if key.len() > 256 {
+        fail bad_request("The key must be at most 256 characters long.")
+    }
+    if key == "." || key == ".." {
+        fail bad_request("The key must not be '.' or '..'.")
+    }
+    for i in 0..key.len() {
+        if key.byte(i) == '%' {
+            fail bad_request("The key must not contain '%'.")
+        }
+    }
+    true
+}
+
+pub fn validate_label(label: str) -> bool fails { ApiError } {
+    if label.len() > 256 {
+        fail bad_request("The label must be at most 256 characters long.")
+    }
+    true
+}
+
+pub fn validate_input(input: KeyValueInput) -> bool fails { ApiError } {
+    let _ = validate_key(input.key)?
+    let _ = validate_label(input.label)?
+    true
+}
+
+pub fn tag_matches(tags: Vec<Tag>, name: str, value: str) -> bool {
+    for t in tags {
+        if t.name == name && t.value == value {
+            return true
+        }
+    }
+    false
+}
+
+pub fn copy_filter(f: SnapshotFilter) -> SnapshotFilter {
+    let tags = Vec.new()
+    for t in f.tags {
+        tags.push(t.clone())
+    }
+    SnapshotFilter { key: f.key.clone(), label: f.label.clone(), has_label: f.has_label, tags: tags }
+}
+
+pub fn copy_filters(filters: Vec<SnapshotFilter>) -> Vec<SnapshotFilter> {
+    let out = Vec.new()
+    for f in filters {
+        out.push(copy_filter(f))
+    }
+    out
+}
+
+pub fn clone_snapshot(s: Snapshot) -> Snapshot {
+    let items = Vec.new()
+    for i in 0..s.items.len() {
+        items.push(clone_kv(s.items[i]))
+    }
+    Snapshot {
+        name: s.name.clone(),
+        status: s.status.clone(),
+        filters: copy_filters(s.filters),
+        composition_type: s.composition_type.clone(),
+        created_ns: s.created_ns,
+        expires_ns: s.expires_ns,
+        retention_period: s.retention_period,
+        size: s.size,
+        items_count: s.items_count,
+        tags: copy_tags(s.tags),
+        description: s.description.clone(),
+        etag: s.etag.clone(),
+        items: items,
+    }
+}
+
+pub fn str_vec_matches(have: Vec<str>, want: Vec<str>) -> bool {
+    for w in want {
+        let found = false
+        for h in have {
+            if h == w {
+                found = true
+            }
+        }
+        if !found {
+            return false
+        }
+    }
+    true
+}
+
+pub fn filter_matches_kv(kv: KeyValue, f: SnapshotFilter) -> bool {
+    if !kv_matches(kv, f.key, true, f.label, f.has_label, f.tags) {
+        return false
+    }
+    true
+}
+
+pub fn kv_matches_filters(kv: KeyValue, filters: Vec<SnapshotFilter>) -> bool {
+    for i in 0..filters.len() {
+        if filter_matches_kv(kv, filters[i]) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn kv_id_exists(items: Vec<KeyValue>, key: str, label: str) -> bool {
+    for i in 0..items.len() {
+        if items[i].key == key && items[i].label == label {
+            return true
+        }
+    }
+    false
+}
+
+pub fn key_exists_with_other_label(items: Vec<KeyValue>, key: str, label: str) -> bool {
+    for i in 0..items.len() {
+        if items[i].key == key && items[i].label != label {
+            return true
+        }
+    }
+    false
+}
+
+pub fn kv_size(kv: KeyValue) -> u64 {
+    let n = kv.key.len() + kv.label.len() + kv.value.len() + kv.content_type.len() + kv.description.len()
+    for t in kv.tags {
+        n += t.name.len() + t.value.len()
+    }
+    n
+}
+
+pub fn same_filter(a: SnapshotFilter, b: SnapshotFilter) -> bool {
+    if a.key != b.key || a.label != b.label || a.has_label != b.has_label || a.tags.len() != b.tags.len() {
+        return false
+    }
+    for i in 0..a.tags.len() {
+        if a.tags[i] != b.tags[i] {
+            return false
+        }
+    }
+    true
+}
+
+pub fn Store.index_of_snapshot(s: Store, name: str) -> Option<u64> {
+    for i in 0..s.snapshots.len() {
+        if s.snapshots[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn Store.get_snapshot(s: Store, name: str) -> Snapshot fails { ApiError } {
+    match s.index_of_snapshot(name) {
+        .Some(i) => clone_snapshot(s.snapshots[i]),
+        .None => fail api_error(404, "Not Found", "snapshot", "The snapshot was not found."),
+    }
+}
+
+pub fn Store.create_snapshot(mut s: Store, name: str, filters: Vec<SnapshotFilter>, composition_type: str, retention_period: u64, tags: Vec<Tag>, description: str, now_ns: i64) -> Snapshot fails { ApiError } {
+    if name.len() == 0 || name.len() > 256 {
+        fail bad_request("The snapshot name must be between 1 and 256 characters long.")
+    }
+    if s.index_of_snapshot(name).is_some() {
+        fail api_error(409, "Conflict", "name", "A snapshot with that name already exists.")
+    }
+    if filters.len() == 0 {
+        fail bad_request("A snapshot requires at least one filter.")
+    }
+    if composition_type != "key" && composition_type != "key_label" {
+        fail bad_request("composition_type must be 'key' or 'key_label'.")
+    }
+    if retention_period < 3600 || retention_period > 7776000 {
+        fail bad_request("retention_period must be between 3600 and 7776000 seconds.")
+    }
+    let items = Vec.new()
+    for i in 0..s.items.len() {
+        let kv = s.items[i]
+        if kv_matches_filters(kv, filters) && !kv_id_exists(items, kv.key, kv.label) {
+            items.push(clone_kv(kv))
+        }
+    }
+    sort_kvs(mut items)
+    if composition_type == "key" {
+        for i in 0..items.len() {
+            if key_exists_with_other_label(items, items[i].key, items[i].label) {
+                fail bad_request("Snapshot composition 'key' requires unique keys across labels.")
+            }
+        }
+    }
+    let size: u64 = 0
+    for i in 0..items.len() {
+        size += kv_size(items[i])
+    }
+    let items_count = items.len()
+    let etag = s.next_etag()
+    let snap = Snapshot {
+        name: name.clone(),
+        status: "ready",
+        filters: copy_filters(filters),
+        composition_type: composition_type.clone(),
+        created_ns: now_ns,
+        expires_ns: 0,
+        retention_period: retention_period,
+        size: size,
+        items_count: items_count,
+        tags: copy_tags(tags),
+        description: description.clone(),
+        etag: etag,
+        items: items,
+    }
+    s.snapshots.push(clone_snapshot(snap))
+    snap
+}
+
+pub fn Store.update_snapshot_status(mut s: Store, name: str, status: str, if_match: str, if_none_match: str, now_ns: i64) -> Snapshot fails { ApiError } {
+    let i = match s.index_of_snapshot(name) {
+        .Some(value) => value,
+        .None => fail api_error(404, "Not Found", "snapshot", "The snapshot was not found."),
+    }
+    let old = clone_snapshot(s.snapshots[i])
+    let _ = check_preconditions(true, old.etag, if_match, if_none_match)?
+    if status != "archived" && status != "ready" {
+        fail bad_request("Snapshot status must be 'archived' or 'ready'.")
+    }
+    if old.status == status {
+        return old
+    }
+    let etag = s.next_etag()
+    let expires = if status == "archived" { now_ns + (old.retention_period.to_i64() * 1000000000) } else { 0 }
+    let updated = Snapshot {
+        name: old.name.clone(),
+        status: status.clone(),
+        filters: copy_filters(old.filters),
+        composition_type: old.composition_type.clone(),
+        created_ns: old.created_ns,
+        expires_ns: expires,
+        retention_period: old.retention_period,
+        size: old.size,
+        items_count: old.items_count,
+        tags: copy_tags(old.tags),
+        description: old.description.clone(),
+        etag: etag,
+        items: copy_items(old.items),
+    }
+    s.snapshots[i] = clone_snapshot(updated)
+    updated
+}
+
+pub fn copy_items(items: Vec<KeyValue>) -> Vec<KeyValue> {
+    let out = Vec.new()
+    for i in 0..items.len() {
+        out.push(clone_kv(items[i]))
+    }
+    out
+}
+
+pub fn Store.list_snapshots(s: Store, name_filter: str, has_name_filter: bool, status_filters: Vec<str>) -> Vec<Snapshot> {
+    let out = Vec.new()
+    for i in 0..s.snapshots.len() {
+        let snap = s.snapshots[i]
+        if has_name_filter && !filter_matches(name_filter, snap.name) {
+            continue
+        }
+        let status_ok = status_filters.len() == 0
+        for j in 0..status_filters.len() {
+            if snap.status == status_filters[j] {
+                status_ok = true
+            }
+        }
+        if status_ok {
+            out.push(clone_snapshot(snap))
+        }
+    }
+    // sort by name
+    let n = out.len()
+    for i in 1..n {
+        let j = i
+        while j > 0 && std.text.cmp(out[j].name, out[j - 1].name) is .Less {
+            let left = clone_snapshot(out[j - 1])
+            let right = clone_snapshot(out[j])
+            out[j - 1] = right
+            out[j] = left
+            j -= 1
+        }
+    }
+    out
+}
+
+pub fn Store.snapshot_items(s: Store, name: str) -> Vec<KeyValue> fails { ApiError } {
+    let snap = s.get_snapshot(name)?
+    snap.items
+}
+
+/// Finds the live index for a key and normalized (possibly empty) label.
+pub fn Store.index_of(s: Store, key: str, label: str) -> Option<u64> {
+    let wanted = normalize_label(label)
+    for i in 0..s.items.len() {
+        let kv = s.items[i]
+        if kv.key == key && kv.label == wanted {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn Store.next_etag(mut s: Store) -> str {
+    s.seq += 1
+    let text = "e"
+    std.text.push_u64(mut text, s.seq)
+    text
+}
+
+pub fn Store.etag_seq(s: Store) -> u64 {
+    s.seq
+}
+
+/// Checks If-Match / If-None-Match headers against `etag` (None when missing).
+pub fn check_preconditions(exists: bool, etag: str, if_match: str, if_none_match: str) -> bool fails { ApiError } {
+    if if_match.len() > 0 {
+        let ok = if if_match == "*" {
+            exists
+        } else {
+            exists && etag_header_equal(if_match, etag)
+        }
+        if !ok {
+            fail precondition_failed()
+        }
+    }
+    if if_none_match.len() > 0 {
+        let matched = if if_none_match == "*" {
+            exists
+        } else {
+            exists && etag_header_equal(if_none_match, etag)
+        }
+        if matched {
+            fail precondition_failed()
+        }
+    }
+    true
+}
+
+/// Compares an HTTP entity tag from a header (possibly quoted or weak) to our raw etag.
+pub fn etag_header_equal(header: str, etag: str) -> bool {
+    let h = header.trim()
+    let h2: str = if h.starts_with("W/") { h[2..h.len()].clone() } else { h.clone() }
+    let a = strip_etag_quotes(h2)
+    let b = strip_etag_quotes(etag)
+    a == b
+}
+
+pub fn strip_etag_quotes(s: str) -> str {
+    let t = s.trim()
+    if t.len() >= 2 && t.starts_with("\"") && t.ends_with("\"") {
+        return t[1..t.len() - 1].clone()
+    }
+    if t.len() >= 2 && t.starts_with("'") && t.ends_with("'") {
+        return t[1..t.len() - 1].clone()
+    }
+    t.clone()
+}
+
+/// Applies condition headers then PUT. `exists` and current etag are checked by caller via this helper.
+pub fn Store.put_checked(mut s: Store, input: KeyValueInput, if_match: str, if_none_match: str, now_ns: i64) -> KeyValue fails { ApiError } {
+    let _ = validate_input(input)?
+    let norm_label = normalize_label(input.label)
+    let found = s.index_of(input.key, norm_label)
+    let exists = found.is_some()
+    let current_etag = ""
+    let locked = false
+    if found is .Some(i) {
+        let old = s.items[i]
+        current_etag = old.etag.clone()
+        locked = old.locked
+    }
+    let _ = check_preconditions(exists, current_etag, if_match, if_none_match)?
+    if locked {
+        fail locked_error()
+    }
+    let etag = s.next_etag()
+    let kv = KeyValue {
+        key: input.key.clone(),
+        label: norm_label,
+        value: input.value.clone(),
+        has_value: input.has_value,
+        content_type: input.content_type.clone(),
+        description: input.description.clone(),
+        tags: copy_tags(input.tags),
+        locked: false,
+        etag: etag,
+        last_modified_ns: now_ns,
+    }
+    s.revisions.push(clone_kv(kv))
+    match found {
+        .Some(i) => {
+            s.items[i] = clone_kv(kv)
+        },
+        .None => {
+            s.items.push(clone_kv(kv))
+        },
+    }
+    kv
+}
+
+pub fn Store.get_current(s: Store, key: str, label: str) -> KeyValue fails { ApiError } {
+    match s.index_of(key, label) {
+        .Some(i) => clone_kv(s.items[i]),
+        .None => fail not_found(),
+    }
+}
+
+pub fn Store.get_checked(s: Store, key: str, label: str, if_match: str, if_none_match: str) -> KeyValue fails { ApiError } {
+    let kv = s.get_current(key, label)?
+    let _ = check_preconditions(true, kv.etag, if_match, if_none_match)?
+    kv
+}
+
+pub fn Store.delete_checked(mut s: Store, key: str, label: str, if_match: str, if_none_match: str) -> Option<KeyValue> fails { ApiError } {
+    match s.index_of(key, label) {
+        .None => {
+            if if_match.len() > 0 {
+                fail not_found()
+            }
+            .None
+        },
+        .Some(i) => {
+            let old = clone_kv(s.items[i])
+            let _ = check_preconditions(true, old.etag, if_match, if_none_match)?
+            if old.locked {
+                fail locked_error()
+            }
+            let removed = s.items.remove(i) ?? clone_kv(old)
+            .Some(removed)
+        },
+    }
+}
+
+pub fn Store.lock_checked(mut s: Store, key: str, label: str, if_match: str, if_none_match: str, now_ns: i64) -> KeyValue fails { ApiError } {
+    let i = match s.index_of(key, label) {
+        .Some(value) => value,
+        .None => fail not_found(),
+    }
+    let old = clone_kv(s.items[i])
+    let _ = check_preconditions(true, old.etag, if_match, if_none_match)?
+    if old.locked {
+        return old
+    }
+    let etag = s.next_etag()
+    let updated = KeyValue {
+        key: old.key.clone(),
+        label: old.label.clone(),
+        value: old.value.clone(),
+        has_value: old.has_value,
+        content_type: old.content_type.clone(),
+        description: old.description.clone(),
+        tags: copy_tags(old.tags),
+        locked: true,
+        etag: etag,
+        last_modified_ns: now_ns,
+    }
+    s.items[i] = clone_kv(updated)
+    s.revisions.push(clone_kv(updated))
+    updated
+}
+
+pub fn Store.unlock_checked(mut s: Store, key: str, label: str, if_match: str, if_none_match: str, now_ns: i64) -> KeyValue fails { ApiError } {
+    let i = match s.index_of(key, label) {
+        .Some(value) => value,
+        .None => fail not_found(),
+    }
+    let old = clone_kv(s.items[i])
+    let _ = check_preconditions(true, old.etag, if_match, if_none_match)?
+    if !old.locked {
+        return old
+    }
+    let etag = s.next_etag()
+    let updated = KeyValue {
+        key: old.key.clone(),
+        label: old.label.clone(),
+        value: old.value.clone(),
+        has_value: old.has_value,
+        content_type: old.content_type.clone(),
+        description: old.description.clone(),
+        tags: copy_tags(old.tags),
+        locked: false,
+        etag: etag,
+        last_modified_ns: now_ns,
+    }
+    s.items[i] = clone_kv(updated)
+    s.revisions.push(clone_kv(updated))
+    updated
+}
+
+pub fn normalize_label(label: str) -> str {
+    if label.len() == 1 && label.byte(0) == 0 {
+        return ""
+    }
+    label.clone()
+}
+
+/// Match a comma-escaped App Configuration filter (`*` wildcard, `\` escape).
+pub fn filter_matches(filter: str, value: str) -> bool {
+    if filter.len() == 0 {
+        return value.len() == 0
+    }
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= filter.len() {
+        if i == filter.len() || (filter.byte(i) == ',' && (i == 0 || filter.byte(i - 1) != '\\')) {
+            // A doubled backslash before a comma is a literal backslash; count the run.
+            let slashes: u64 = 0
+            let j = i
+            while j > start && filter.byte(j - 1) == '\\' {
+                slashes += 1
+                j -= 1
+            }
+            let separator = i == filter.len() || (slashes % 2 == 0)
+            if separator {
+                let seg = if i == start { "" } else { filter[start..i].clone() }
+                if pattern_matches(seg, value) {
+                    return true
+                }
+                start = i + 1
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn pattern_matches(pattern: str, text: str) -> bool {
+    if pattern.len() == 1 && pattern.byte(0) == 0 {
+        return text.len() == 0
+    }
+    glob_match(pattern, text)
+}
+
+pub fn glob_match(pattern: str, text: str) -> bool {
+    glob_rec(pattern, 0, text, 0)
+}
+
+pub fn glob_rec(pattern: str, pi: u64, text: str, ti: u64) -> bool {
+    if pi >= pattern.len() {
+        return ti >= text.len()
+    }
+    let c = pattern.byte(pi)
+    if c == '\\' && pi + 1 < pattern.len() {
+        let lit = pattern.byte(pi + 1)
+        if ti < text.len() && text.byte(ti) == lit {
+            return glob_rec(pattern, pi + 2, text, ti + 1)
+        }
+        return false
+    }
+    if c == '*' {
+        let next = pi + 1
+        while next < pattern.len() && pattern.byte(next) == '*' {
+            next += 1
+        }
+        if next >= pattern.len() {
+            return true
+        }
+        let k = ti
+        while k <= text.len() {
+            if glob_rec(pattern, next, text, k) {
+                return true
+            }
+            k += 1
+        }
+        return false
+    }
+    if ti < text.len() && text.byte(ti) == c {
+        return glob_rec(pattern, pi + 1, text, ti + 1)
+    }
+    false
+}
+
+pub fn unescape_filter(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == '\\' && i + 1 < s.len() {
+            out.push_byte(s.byte(i + 1))
+            i += 2
+        } else {
+            out.push_byte(s.byte(i))
+            i += 1
+        }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+pub fn kv_matches(kv: KeyValue, key_filter: str, has_key_filter: bool, label_filter: str, has_label_filter: bool, tag_filters: Vec<str>) -> bool {
+    if has_key_filter && !filter_matches(key_filter, kv.key) {
+        return false
+    }
+    if has_label_filter {
+        let null_filter = label_filter.len() == 1 && label_filter.byte(0) == 0
+        if null_filter {
+            if kv.label.len() != 0 {
+                return false
+            }
+        } else if !filter_matches(label_filter, kv.label) {
+            return false
+        }
+    }
+    for tf_item in tag_filters {
+        let tf: str = tf_item.clone()
+        if tf.len() == 0 {
+            continue
+        }
+        // A tag filter is `name=value`; a bare name checks existence.
+        let split = try { tf.find("=")? } catch { std.NotFound {} => std.u64.MAX }
+        if split == std.u64.MAX {
+            let present = false
+            for t in kv.tags {
+                if t.name == tf {
+                    present = true
+                }
+            }
+            if !present {
+                return false
+            }
+        } else {
+            let name_part: str = tf[0..split].clone()
+            let value_part: str = tf[split + 1..tf.len()].clone()
+            let name = unescape_filter(name_part)
+            let value = unescape_filter(value_part)
+            if !tag_matches(kv.tags, name, value) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+pub fn kv_cmp(a: KeyValue, b: KeyValue) -> std.Ordering {
+    let c = std.text.cmp(a.key, b.key)
+    if !(c is .Equal) {
+        return c
+    }
+    std.text.cmp(a.label, b.label)
+}
+
+pub fn Store.list(s: Store, key_filter: str, has_key_filter: bool, label_filter: str, has_label_filter: bool, tag_filters: Vec<str>) -> Vec<KeyValue> {
+    let out = Vec.new()
+    for i in 0..s.items.len() {
+        let kv = s.items[i]
+        if kv_matches(kv, key_filter, has_key_filter, label_filter, has_label_filter, tag_filters) {
+            out.push(clone_kv(kv))
+        }
+    }
+    sort_kvs(mut out)
+    out
+}
+
+pub fn sort_kvs(mut xs: Vec<KeyValue>) {
+    let n = xs.len()
+    for i in 1..n {
+        let j = i
+        while j > 0 && kv_lt(xs[j], xs[j - 1]) {
+            let left = clone_kv(xs[j - 1])
+            let right = clone_kv(xs[j])
+            xs[j - 1] = right
+            xs[j] = left
+            j -= 1
+        }
+    }
+}
+
+pub fn kv_lt(a: KeyValue, b: KeyValue) -> bool {
+    kv_cmp(a, b) is .Less
+}
+
+pub fn Store.revisions_matching(s: Store, key_filter: str, has_key_filter: bool, label_filter: str, has_label_filter: bool, tag_filters: Vec<str>) -> Vec<KeyValue> {
+    let out = Vec.new()
+    for i in 0..s.revisions.len() {
+        let kv = s.revisions[i]
+        if kv_matches(kv, key_filter, has_key_filter, label_filter, has_label_filter, tag_filters) {
+            out.push(clone_kv(kv))
+        }
+    }
+    out
+}
+
+pub fn Store.labels(s: Store, name_filter: str, has_name_filter: bool) -> Vec<str> {
+    let out = Vec.new()
+    for i in 0..s.items.len() {
+        let kv = s.items[i]
+        if kv.label.len() == 0 {
+            continue
+        }
+        if has_name_filter && !filter_matches(name_filter, kv.label) {
+            continue
+        }
+        out.push(kv.label.clone())
+    }
+    out.sort()
+    let uniq = Vec.new()
+    for i in 0..out.len() {
+        if i == 0 || out[i] != out[i - 1] {
+            uniq.push(out[i].clone())
+        }
+    }
+    uniq
+}
+
+pub fn Store.keys(s: Store, name_filter: str, has_name_filter: bool) -> Vec<str> {
+    let out = Vec.new()
+    for i in 0..s.items.len() {
+        let kv = s.items[i]
+        if has_name_filter && !filter_matches(name_filter, kv.key) {
+            continue
+        }
+        out.push(kv.key.clone())
+    }
+    out.sort()
+    let uniq = Vec.new()
+    for i in 0..out.len() {
+        if i == 0 || out[i] != out[i - 1] {
+            uniq.push(out[i].clone())
+        }
+    }
+    uniq
+}
+
+/// Stable page ETag derived from the matched items.
+pub fn items_etag(items: Vec<KeyValue>) -> str {
+    let h: u64 = 14695981039346656037
+    for i in 0..items.len() {
+        let kv = items[i]
+        h = fnv(h, kv.key)
+        h = fnv(h, kv.label)
+        h = fnv(h, kv.etag)
+    }
+    let out = "p"
+    std.text.push_u64(mut out, h)
+    out
+}
+
+@overflow(wrap)
+pub fn fnv(h0: u64, s: str) -> u64 {
+    let h = h0
+    for i in 0..s.len() {
+        h ^= s.byte(i).to_u64()
+        h *= 1099511628211
+    }
+    h
+}

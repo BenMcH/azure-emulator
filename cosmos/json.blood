@@ -1,0 +1,778 @@
+namespace cosmos
+
+/// A small mutable JSON value model used for Cosmos documents, SQL evaluation,
+/// projection, patch and system-property injection.
+pub struct JField {
+    key: str,
+    val: JVal,
+}
+
+pub enum JVal {
+    Undefined
+    Null
+    Bool(bool)
+    Num(str)
+    Str(str)
+    Arr(Vec<JVal>)
+    Obj(Vec<JField>)
+}
+
+pub fn jv_null() -> JVal { JVal.Null }
+pub fn jv_bool(v: bool) -> JVal { JVal.Bool(v) }
+pub fn jv_num(v: str) -> JVal { JVal.Num(v.clone()) }
+pub fn jv_int(v: i64) -> JVal { JVal.Num(std.text.show(v)) }
+pub fn jv_u64(v: u64) -> JVal { JVal.Num(std.text.show(v)) }
+pub fn jv_str(v: str) -> JVal { JVal.Str(v.clone()) }
+
+pub fn field(key: str, val: JVal) -> JField {
+    JField { key: key.clone(), val: jv_clone(val) }
+}
+
+pub fn jv_clone(v: JVal) -> JVal {
+    match v {
+        .Undefined => JVal.Undefined,
+        .Null => JVal.Null,
+        .Bool(b) => JVal.Bool(b),
+        .Num(n) => JVal.Num(n.clone()),
+        .Str(s) => JVal.Str(s.clone()),
+        .Arr(items) => {
+            let out = Vec.with_capacity(items.len())
+            for it in items {
+                out.push(jv_clone(it))
+            }
+            JVal.Arr(out)
+        },
+        .Obj(fields) => {
+            let out = Vec.with_capacity(fields.len())
+            for f in fields {
+                out.push(field(f.key.clone(), jv_clone(f.val)))
+            }
+            JVal.Obj(out)
+        },
+    }
+}
+
+pub fn jval_from_node(node: std.json.DocNode) -> JVal {
+    match node.kind() {
+        .Null => JVal.Null,
+        .Bool => JVal.Bool(node.as_bool() ?? false),
+        .Number => {
+            let raw: str = try { std.text.from_utf8_slice(node.raw_bytes())? } catch { _ => "0" }
+            JVal.Num(raw.trim().clone())
+        },
+        .Str => JVal.Str(node.as_str() ?? ""),
+        .Array => {
+            let out = Vec.new()
+            let it = node.elems()
+            while it.next(node) is .Some(ch) {
+                out.push(jval_from_node(ch))
+            }
+            JVal.Arr(out)
+        },
+        .Object => {
+            let out = Vec.new()
+            let it = node.fields()
+            while it.next(node) is .Some(f) {
+                out.push(field(f.key_str().clone(), jval_from_node(f.value)))
+            }
+            JVal.Obj(out)
+        },
+    }
+}
+
+pub fn parse_jval(text: str) -> Option<JVal> {
+    let doc: std.json.Doc = try { std.json.Doc.parse(text)? } catch {
+        _ => return .None,
+    }
+    .Some(jval_from_node(doc.root()))
+}
+
+fn write_u_escape(mut out: std.bytes.Bytes, cp: u32) {
+    let hex = "0123456789abcdef"
+    out.push_str("\\u")
+    out.push_byte(hex.byte(((cp >> 12) & 15).to_u64()))
+    out.push_byte(hex.byte(((cp >> 8) & 15).to_u64()))
+    out.push_byte(hex.byte(((cp >> 4) & 15).to_u64()))
+    out.push_byte(hex.byte((cp & 15).to_u64()))
+}
+
+pub fn write_jstr(mut out: std.bytes.Bytes, s: str) {
+    std.json.push_str(mut out, s)
+}
+
+pub fn write_jval(mut out: std.bytes.Bytes, v: JVal) {
+    match v {
+        .Undefined => out.push_str("null"),
+        .Null => out.push_str("null"),
+        .Bool(b) => if b { out.push_str("true") } else { out.push_str("false") },
+        .Num(n) => out.push_str(n),
+        .Str(s) => write_jstr(mut out, s),
+        .Arr(items) => {
+            out.push_byte('[')
+            let i: u64 = 0
+            while i < items.len() {
+                if i > 0 { out.push_byte(',') }
+                write_jval(mut out, jv_clone(items[i]))
+                i += 1
+            }
+            out.push_byte(']')
+        },
+        .Obj(fields) => {
+            out.push_byte('{')
+            let i: u64 = 0
+            while i < fields.len() {
+                if i > 0 { out.push_byte(',') }
+                write_jstr(mut out, fields[i].key)
+                out.push_byte(':')
+                write_jval(mut out, jv_clone(fields[i].val))
+                i += 1
+            }
+            out.push_byte('}')
+        },
+    }
+}
+
+pub fn jval_to_str(v: JVal) -> str {
+    let out = std.bytes.Bytes.with_capacity(128)
+    write_jval(mut out, v)
+    out.to_str() ?? "null"
+}
+
+pub fn jv_is_object(v: JVal) -> bool {
+    match v {
+        .Obj(_) => true,
+        _ => false,
+    }
+}
+
+pub fn jv_is_array(v: JVal) -> bool {
+    match v {
+        .Arr(_) => true,
+        _ => false,
+    }
+}
+
+pub fn jv_get(v: JVal, key: str) -> Option<JVal> {
+    match v {
+        .Obj(fields) => {
+            let i: u64 = 0
+            while i < fields.len() {
+                if fields[i].key == key {
+                    return .Some(jv_clone(fields[i].val))
+                }
+                i += 1
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+pub fn jv_get_or_undefined(v: JVal, key: str) -> JVal {
+    match jv_get(v, key) {
+        .Some(x) => x,
+        .None => JVal.Undefined,
+    }
+}
+
+pub fn jv_get_str(v: JVal, key: str) -> Option<str> {
+    match jv_get(v, key) {
+        .Some(JVal.Str(s)) => .Some(s),
+        _ => .None,
+    }
+}
+
+pub fn jv_get_num(v: JVal, key: str) -> Option<f64> {
+    match jv_get(v, key) {
+        .Some(JVal.Num(n)) => try { .Some(std.num.parse_f64(n)?) } catch { _ => .None },
+        _ => .None,
+    }
+}
+
+pub fn jv_get_i64(v: JVal, key: str) -> Option<i64> {
+    match jv_get(v, key) {
+        .Some(JVal.Num(n)) => {
+            let t = n.trim()
+            let i: Option<i64> = try { .Some(std.num.parse_i64(t)?) } catch { _ => .None }
+            match i {
+                .Some(x) => .Some(x),
+                .None => match jv_get_num(v, key) {
+                    .Some(f) => .Some(f.to_i64()),
+                    .None => .None,
+                },
+            }
+        },
+        .Some(JVal.Str(s)) => try { .Some(std.num.parse_i64(s.trim())?) } catch { _ => .None },
+        _ => .None,
+    }
+}
+
+pub fn jv_get_bool(v: JVal, key: str) -> Option<bool> {
+    match jv_get(v, key) {
+        .Some(JVal.Bool(b)) => .Some(b),
+        _ => .None,
+    }
+}
+
+pub fn jv_get_array(v: JVal, key: str) -> Option<Vec<JVal>> {
+    match jv_get(v, key) {
+        .Some(JVal.Arr(items)) => {
+            let out = Vec.with_capacity(items.len())
+            for it in items {
+                out.push(jv_clone(it))
+            }
+            .Some(out)
+        },
+        _ => .None,
+    }
+}
+
+pub fn jv_get_obj(v: JVal, key: str) -> Option<Vec<JField>> {
+    match jv_get(v, key) {
+        .Some(JVal.Obj(fields)) => {
+            let out = Vec.with_capacity(fields.len())
+            for f in fields {
+                out.push(field(f.key.clone(), jv_clone(f.val)))
+            }
+            .Some(out)
+        },
+        _ => .None,
+    }
+}
+
+pub fn jv_set(fields: Vec<JField>, key: str, val: JVal) -> Vec<JField> {
+    let out = Vec.with_capacity(fields.len() + 1)
+    let found = false
+    let i: u64 = 0
+    while i < fields.len() {
+        if fields[i].key == key {
+            out.push(field(key, jv_clone(val)))
+            found = true
+        } else {
+            out.push(field(fields[i].key.clone(), jv_clone(fields[i].val)))
+        }
+        i += 1
+    }
+    if !found {
+        out.push(field(key, jv_clone(val)))
+    }
+    out
+}
+
+pub fn jv_obj_set(v: JVal, key: str, val: JVal) -> JVal {
+    match v {
+        .Obj(fields) => JVal.Obj(jv_set(fields, key, val)),
+        _ => {
+            let fields = Vec.new()
+            fields.push(field(key, val))
+            JVal.Obj(fields)
+        },
+    }
+}
+
+pub fn jv_obj_remove(fields: Vec<JField>, key: str) -> Vec<JField> {
+    let out = Vec.with_capacity(fields.len())
+    let i: u64 = 0
+    while i < fields.len() {
+        if fields[i].key != key {
+            out.push(field(fields[i].key.clone(), jv_clone(fields[i].val)))
+        }
+        i += 1
+    }
+    out
+}
+
+pub fn jv_obj_without_system(fields: Vec<JField>) -> Vec<JField> {
+    let out = Vec.with_capacity(fields.len())
+    for f in fields {
+        let k = f.key
+        if k != "_rid" && k != "_self" && k != "_etag" && k != "_ts" && k != "_attachments" {
+            out.push(field(k, f.val))
+        }
+    }
+    out
+}
+
+pub fn jv_at(v: JVal, idx: u64) -> JVal {
+    match v {
+        .Arr(items) => if idx < items.len() { jv_clone(items[idx]) } else { JVal.Undefined },
+        _ => JVal.Undefined,
+    }
+}
+
+pub fn jv_len(v: JVal) -> Option<u64> {
+    match v {
+        .Arr(items) => .Some(items.len()),
+        .Obj(fields) => .Some(fields.len()),
+        .Str(s) => .Some(s.len()),
+        _ => .None,
+    }
+}
+
+pub fn jv_num_f64(n: str) -> Option<f64> {
+    try { .Some(std.num.parse_f64(n.trim())?) } catch { _ => .None }
+}
+
+pub fn format_num_f64(x: f64) -> str {
+    if x != x {
+        return "null"
+    }
+    let s = std.text.show(x)
+    s
+}
+
+pub fn jv_num_i64(v: JVal) -> Option<i64> {
+    match v {
+        .Num(n) => {
+            let t = n.trim()
+            let direct: Option<i64> = try { .Some(std.num.parse_i64(t)?) } catch { _ => .None }
+            match direct {
+                .Some(i) => .Some(i),
+                .None => match jv_num_f64(n) {
+                    .Some(f) => .Some(f.to_i64()),
+                    .None => .None,
+                },
+            }
+        },
+        _ => .None,
+    }
+}
+
+pub fn jv_num_is_int_text(n: str) -> bool {
+    let t = n.trim()
+    if t.len() == 0 { return false }
+    let i: u64 = 0
+    while i < t.len() {
+        let c = t.byte(i)
+        if c == '.' || c == 'e' || c == 'E' { return false }
+        i += 1
+    }
+    true
+}
+
+fn path_segment_unescape(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '~' && i + 1 < s.len() {
+            let n = s.byte(i + 1)
+            if n == '1' {
+                out.push_byte('/')
+                i += 2
+                continue
+            }
+            if n == '0' {
+                out.push_byte('~')
+                i += 2
+                continue
+            }
+        }
+        out.push_byte(c)
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+pub enum PPath {
+    Key(str)
+    Idx(u64)
+    Append
+}
+
+pub fn parse_json_pointer(path: str) -> Option<Vec<PPath>> {
+    if path.len() == 0 || path.byte(0) != '/' {
+        return .None
+    }
+    let out = Vec.new()
+    let start: u64 = 1
+    let i: u64 = 1
+    while i <= path.len() {
+        if i == path.len() || path.byte(i) == '/' {
+            let seg = path[start..i]
+            let key = path_segment_unescape(seg)
+            if key == "-" {
+                out.push(PPath.Append)
+            } else if key.len() > 0 && is_all_digits(key) {
+                let idx_opt: Option<u64> = try { .Some(std.num.parse_u64(key)?) } catch { _ => .None }
+                let idx = match idx_opt {
+                    .Some(v) => v,
+                    .None => return .None,
+                }
+                out.push(PPath.Idx(idx))
+            } else {
+                out.push(PPath.Key(key))
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    .Some(out)
+}
+
+fn is_all_digits(s: str) -> bool {
+    if s.len() == 0 { return false }
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c < '0' || c > '9' { return false }
+        i += 1
+    }
+    true
+}
+
+// Patch operations use a small enum result to avoid throwing across pure JSON helpers.
+pub enum PatchResult {
+    Ok { val: JVal }
+    Missing
+    Invalid { message: str }
+}
+
+fn patch_parent(v: JVal, path: Vec<PPath>, pos: u64, op: str, from_path: Vec<PPath>, newval: JVal) -> PatchResult {
+    if pos >= path.len() {
+        match op {
+            "remove" => return PatchResult.Ok { val: JVal.Undefined },
+            _ => return PatchResult.Ok { val: jv_clone(newval) },
+        }
+    }
+    let seg = path[pos]
+    match seg {
+        PPath.Key(k) => {
+            match v {
+                .Obj(fields) => {
+                    let exists = has_key(fields, k)
+                    if pos + 1 == path.len() {
+                        if op == "remove" {
+                            if !exists { return PatchResult.Missing }
+                            return PatchResult.Ok { val: JVal.Obj(jv_obj_remove(fields, k)) }
+                        }
+                        if (op == "replace") && !exists {
+                            return PatchResult.Invalid { message: "The patch replace path does not exist." }
+                        }
+                        return PatchResult.Ok { val: JVal.Obj(jv_set(fields, k, jv_clone(newval))) }
+                    }
+                    let child = if exists { jv_get(JVal.Obj(jv_clone_fields(fields)), k) ?? JVal.Undefined } else { JVal.Undefined }
+                    if exists {
+                        let rec = patch_parent(child, path, pos + 1, op, from_path, jv_clone(newval))
+                        match rec {
+                            PatchResult.Ok { val: updated } => PatchResult.Ok { val: JVal.Obj(jv_set(fields, k, updated)) },
+                            .Missing => PatchResult.Missing,
+                            .Invalid { message: m } => PatchResult.Invalid { message: m },
+                        }
+                    } else {
+                        if op == "remove" || op == "replace" {
+                            return PatchResult.Missing
+                        }
+                        if op == "add" || op == "set" {
+                            let fresh = if op == "add" || op == "set" { JVal.Obj(Vec.new()) } else { JVal.Undefined }
+                            let rec = patch_parent(fresh, path, pos + 1, op, from_path, jv_clone(newval))
+                            match rec {
+                                PatchResult.Ok { val: updated } => PatchResult.Ok { val: JVal.Obj(jv_set(fields, k, updated)) },
+                                .Missing => PatchResult.Missing,
+                                .Invalid { message: m } => PatchResult.Invalid { message: m },
+                            }
+                        } else {
+                            PatchResult.Missing
+                        }
+                    }
+                },
+                _ => {
+                    if op == "add" || op == "set" {
+                        let fields = Vec.new()
+                        let fresh = JVal.Obj(fields)
+                        let rec = patch_parent(fresh, path, pos, op, from_path, jv_clone(newval))
+                        rec
+                    } else {
+                        PatchResult.Missing
+                    }
+                },
+            }
+        },
+        PPath.Idx(idx) => {
+            match v {
+                .Arr(items) => {
+                    if pos + 1 == path.len() {
+                        if op == "remove" {
+                            if idx >= items.len() { return PatchResult.Missing }
+                            let out = Vec.with_capacity(items.len() - 1)
+                            let i: u64 = 0
+                            while i < items.len() {
+                                if i != idx { out.push(jv_clone(items[i])) }
+                                i += 1
+                            }
+                            return PatchResult.Ok { val: JVal.Arr(out) }
+                        }
+                        if idx >= items.len() {
+                            if op == "add" && idx == items.len() {
+                                let out = Vec.with_capacity(items.len() + 1)
+                                for it in items { out.push(jv_clone(it)) }
+                                out.push(jv_clone(newval))
+                                return PatchResult.Ok { val: JVal.Arr(out) }
+                            }
+                            return PatchResult.Invalid { message: "The patch array index is out of range." }
+                        }
+                        if op == "add" {
+                            let out = Vec.with_capacity(items.len() + 1)
+                            let i: u64 = 0
+                            while i < items.len() {
+                                if i == idx { out.push(jv_clone(newval)) }
+                                out.push(jv_clone(items[i]))
+                                i += 1
+                            }
+                            return PatchResult.Ok { val: JVal.Arr(out) }
+                        }
+                        let out = Vec.with_capacity(items.len())
+                        let i: u64 = 0
+                        while i < items.len() {
+                            if i == idx { out.push(jv_clone(newval)) } else { out.push(jv_clone(items[i])) }
+                            i += 1
+                        }
+                        return PatchResult.Ok { val: JVal.Arr(out) }
+                    }
+                    if idx >= items.len() { return PatchResult.Missing }
+                    let child = jv_clone(items[idx])
+                    let rec = patch_parent(child, path, pos + 1, op, from_path, jv_clone(newval))
+                    match rec {
+                        PatchResult.Ok { val: updated } => {
+                            let out = Vec.with_capacity(items.len())
+                            let i: u64 = 0
+                            while i < items.len() {
+                                if i == idx { out.push(jv_clone(updated)) } else { out.push(jv_clone(items[i])) }
+                                i += 1
+                            }
+                            PatchResult.Ok { val: JVal.Arr(out) }
+                        },
+                        .Missing => PatchResult.Missing,
+                        .Invalid { message: m } => PatchResult.Invalid { message: m },
+                    }
+                },
+                _ => PatchResult.Missing,
+            }
+        },
+        PPath.Append => {
+            match v {
+                .Arr(items) => {
+                    if pos + 1 != path.len() {
+                        return PatchResult.Invalid { message: "The patch path has an invalid append segment." }
+                    }
+                    if op == "remove" { return PatchResult.Missing }
+                    let out = Vec.with_capacity(items.len() + 1)
+                    for it in items { out.push(jv_clone(it)) }
+                    out.push(jv_clone(newval))
+                    PatchResult.Ok { val: JVal.Arr(out) }
+                },
+                _ => PatchResult.Missing,
+            }
+        },
+    }
+}
+
+fn jv_clone_fields(fields: Vec<JField>) -> Vec<JField> {
+    let out = Vec.with_capacity(fields.len())
+    for f in fields {
+        out.push(field(f.key.clone(), jv_clone(f.val)))
+    }
+    out
+}
+
+fn has_key(fields: Vec<JField>, key: str) -> bool {
+    let i: u64 = 0
+    while i < fields.len() {
+        if fields[i].key == key { return true }
+        i += 1
+    }
+    false
+}
+
+pub fn apply_patch_path(root: JVal, path_text: str, op: str, value: JVal) -> PatchResult {
+    let path_opt = parse_json_pointer(path_text)
+    let path = match path_opt {
+        .Some(p) => p,
+        .None => return PatchResult.Invalid { message: "The patch path is not valid." },
+    }
+    if path.len() == 0 {
+        return PatchResult.Invalid { message: "The patch path cannot target the document root." }
+    }
+    patch_parent(root, path, 0, op, Vec.new(), value)
+}
+
+pub fn get_pointer(root: JVal, path_text: str) -> Option<JVal> {
+    let path_opt = parse_json_pointer(path_text)
+    let path = match path_opt {
+        .Some(p) => p,
+        .None => return .None,
+    }
+    let cur = jv_clone(root)
+    let i: u64 = 0
+    while i < path.len() {
+        let seg = path[i]
+        match seg {
+            PPath.Key(k) => {
+                let next = jv_get(cur, k)
+                match next {
+                    .Some(v) => cur = v,
+                    .None => return .None,
+                }
+            },
+            PPath.Idx(idx) => {
+                let next = jv_at(cur, idx)
+                match next {
+                    .Undefined => return .None,
+                    _ => cur = next,
+                }
+            },
+            PPath.Append => return .None,
+        }
+        i += 1
+    }
+    .Some(jv_clone(cur))
+}
+
+pub fn remove_pointer(root: JVal, path_text: str) -> PatchResult {
+    apply_patch_path(root, path_text, "remove", JVal.Undefined)
+}
+
+pub fn jv_add_number(base: JVal, delta: JVal) -> Option<JVal> {
+    match (base, delta) {
+        (.Num(a), .Num(b)) => {
+            let af: Option<f64> = jv_num_f64(a)
+            let bf: Option<f64> = jv_num_f64(b)
+            match (af, bf) {
+                (.Some(x), .Some(y)) => {
+                    if jv_num_is_int_text(a) && jv_num_is_int_text(b) {
+                        let ai: Option<i64> = try { .Some(std.num.parse_i64(a.trim())?) } catch { _ => .None }
+                        let bi: Option<i64> = try { .Some(std.num.parse_i64(b.trim())?) } catch { _ => .None }
+                        match (ai, bi) {
+                            (.Some(aii), .Some(bii)) => {
+                                let sum = aii + bii
+                                return .Some(JVal.Num(std.text.show(sum)))
+                            },
+                            _ => {},
+                        }
+                    }
+                    .Some(JVal.Num(format_num_f64(x + y)))
+                },
+                _ => .None,
+            }
+        },
+        _ => .None,
+    }
+}
+
+pub fn jv_truthy(v: JVal) -> bool {
+    match v {
+        .Bool(true) => true,
+        _ => false,
+    }
+}
+
+pub fn jv_rank(v: JVal) -> u64 {
+    match v {
+        .Undefined => 0,
+        .Null => 1,
+        .Bool(_) => 2,
+        .Num(_) => 3,
+        .Str(_) => 4,
+        .Arr(_) => 5,
+        .Obj(_) => 6,
+    }
+}
+
+pub fn jv_compare(a: JVal, b: JVal) -> std.Ordering {
+    let ra = jv_rank(a)
+    let rb = jv_rank(b)
+    if ra < rb { return .Less }
+    if ra > rb { return .Greater }
+    match (a, b) {
+        (.Undefined, _) => .Equal,
+        (.Null, _) => .Equal,
+        (.Bool(x), .Bool(y)) => if x == y { .Equal } else if !x { .Less } else { .Greater },
+        (.Num(x), .Num(y)) => {
+            let xf: Option<f64> = jv_num_f64(x)
+            let yf: Option<f64> = jv_num_f64(y)
+            match (xf, yf) {
+                (.Some(xv), .Some(yv)) => {
+                    if xv < yv { .Less } else if xv > yv { .Greater } else { .Equal }
+                },
+                _ => std.text.cmp(x, y),
+            }
+        },
+        (.Str(x), .Str(y)) => std.text.cmp(x, y),
+        _ => {
+            let sa = jval_to_str(a)
+            let sb = jval_to_str(b)
+            std.text.cmp(sa, sb)
+        },
+    }
+}
+
+pub fn jv_equal(a: JVal, b: JVal) -> bool {
+    match (a, b) {
+        (.Undefined, .Undefined) => true,
+        (.Null, .Null) => true,
+        (.Bool(x), .Bool(y)) => x == y,
+        (.Num(x), .Num(y)) => {
+            let xf: Option<f64> = jv_num_f64(x)
+            let yf: Option<f64> = jv_num_f64(y)
+            match (xf, yf) {
+                (.Some(xv), .Some(yv)) => xv == yv,
+                _ => false,
+            }
+        },
+        (.Str(x), .Str(y)) => x == y,
+        (.Arr(xs), .Arr(ys)) => {
+            if xs.len() != ys.len() { return false }
+            let i: u64 = 0
+            while i < xs.len() {
+                if !jv_equal(jv_clone(xs[i]), jv_clone(ys[i])) { return false }
+                i += 1
+            }
+            true
+        },
+        (.Obj(xs), .Obj(ys)) => {
+            if xs.len() != ys.len() { return false }
+            let i: u64 = 0
+            while i < xs.len() {
+                let key = xs[i].key.clone()
+                let found = false
+                let j: u64 = 0
+                while j < ys.len() {
+                    if ys[j].key == key {
+                        if !jv_equal(jv_clone(xs[i].val), jv_clone(ys[j].val)) { return false }
+                        found = true
+                        break
+                    }
+                    j += 1
+                }
+                if !found { return false }
+                i += 1
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+pub fn jv_type_name(v: JVal) -> str {
+    match v {
+        .Undefined => "undefined",
+        .Null => "null",
+        .Bool(_) => "boolean",
+        .Num(_) => "number",
+        .Str(_) => "string",
+        .Arr(_) => "array",
+        .Obj(_) => "object",
+    }
+}
+
+pub fn jv_concat_str(x: JVal, y: JVal) -> Option<JVal> {
+    match (x, y) {
+        (.Str(a), .Str(b)) => .Some(JVal.Str("${a}${b}")),
+        // Cosmos coerces primitives in string concatenation only with + when one side string.
+        (.Str(a), .Num(b)) => .Some(JVal.Str("${a}${b}")),
+        (.Num(a), .Str(b)) => .Some(JVal.Str("${a}${b}")),
+        (.Str(a), .Bool(b)) => .Some(JVal.Str("${a}${b}")),
+        (.Bool(a), .Str(b)) => .Some(JVal.Str("${a}${b}")),
+        _ => .None,
+    }
+}

@@ -1,0 +1,1283 @@
+namespace tables
+
+pub const DEFAULT_PORT: str = "10002"
+pub const LOOPBACK: u32 = 2130706433
+pub const LISTENER: u64 = 9223372036854775808
+
+pub struct Header {
+    name: str,
+    value: str,
+}
+
+pub struct HttpRequest {
+    method: str,
+    path: str,
+    query: Vec<QueryPair>,
+    headers: Vec<Header>,
+    body: str,
+}
+
+pub struct HttpResponse {
+    status: u16,
+    reason: str,
+    content_type: str,
+    body: std.bytes.Bytes,
+    etag: str,
+    extra_headers: str,
+}
+
+pub struct Server {
+    store: Store,
+    conns: Map<i32, Conn>,
+}
+
+pub struct Conn {
+    inbox: std.bytes.Bytes,
+    outbox: std.bytes.Bytes,
+    responded: bool,
+}
+
+pub enum ParseState {
+    NeedMore
+    Bad { detail: str }
+    Ready { request: HttpRequest }
+}
+
+pub enum Step {
+    Moved { n: u64 }
+    Blocked
+    Ended
+    Failed
+}
+
+pub fn Conn.new() -> Conn {
+    Conn {
+        inbox: std.bytes.Bytes.with_capacity(8192),
+        outbox: std.bytes.Bytes.with_capacity(8192),
+        responded: false,
+    }
+}
+
+pub fn Server.new() -> Server {
+    Server { store: Store.new(), conns: Map.new() }
+}
+
+pub fn empty_body() -> std.bytes.Bytes {
+    std.bytes.Bytes.with_capacity(0)
+}
+
+pub fn status_reason(status: u16) -> str {
+    if status == 200 { "OK" }
+    else if status == 201 { "Created" }
+    else if status == 202 { "Accepted" }
+    else if status == 204 { "No Content" }
+    else if status == 304 { "Not Modified" }
+    else if status == 400 { "Bad Request" }
+    else if status == 404 { "Not Found" }
+    else if status == 405 { "Method Not Allowed" }
+    else if status == 409 { "Conflict" }
+    else if status == 412 { "Precondition Failed" }
+    else if status == 413 { "Request Entity Too Large" }
+    else if status == 500 { "Internal Server Error" }
+    else if status == 501 { "Not Implemented" }
+    else { "OK" }
+}
+
+pub fn json_response(status: u16, reason: str, move body: std.bytes.Bytes, etag: str, extra_headers: str) -> HttpResponse {
+    HttpResponse {
+        status: status,
+        reason: reason.clone(),
+        content_type: "application/json;odata=minimalmetadata; charset=utf-8",
+        body: body,
+        etag: etag.clone(),
+        extra_headers: extra_headers.clone(),
+    }
+}
+
+pub fn empty_response(status: u16, reason: str, etag: str, extra_headers: str) -> HttpResponse {
+    HttpResponse {
+        status: status,
+        reason: reason.clone(),
+        content_type: "",
+        body: empty_body(),
+        etag: etag.clone(),
+        extra_headers: extra_headers.clone(),
+    }
+}
+
+pub fn error_response(err: ApiError) -> HttpResponse {
+    let extra = "x-ms-error-code: ${err.code}\r\n"
+    json_response(err.status, status_reason(err.status), render_error(err), "", extra)
+}
+
+
+pub fn format_http_date(ns: i64) -> str {
+    let ts = std.time.Timestamp { ns: ns }
+    let dt = std.time.utc(ts)
+    let out = std.bytes.Bytes.with_capacity(32)
+    out.push_str(std.time.weekday_short(std.time.weekday(dt.date)))
+    out.push_str(", ")
+    pad_digits(mut out, dt.date.day.to_u64(), 2)
+    out.push_byte(' ')
+    out.push_str(std.time.month_short(dt.date.month))
+    out.push_byte(' ')
+    pad_digits(mut out, dt.date.year.to_u64(), 4)
+    out.push_byte(' ')
+    pad_digits(mut out, dt.time.hour.to_u64(), 2)
+    out.push_byte(':')
+    pad_digits(mut out, dt.time.minute.to_u64(), 2)
+    out.push_byte(':')
+    pad_digits(mut out, dt.time.second.to_u64(), 2)
+    out.push_str(" GMT")
+    out.to_str() ?? ""
+}
+
+pub fn render_http_response(resp: HttpResponse, head: bool, seq: u64) -> std.bytes.Bytes needs { std.sys.Clock } {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("HTTP/1.1 ")
+    out.push_str(std.text.show(resp.status.to_u64()))
+    out.push_str(" ")
+    out.push_str(resp.reason)
+    out.push_str("\r\n")
+    if resp.content_type.len() > 0 {
+        out.push_str("Content-Type: ")
+        out.push_str(resp.content_type)
+        out.push_str("\r\n")
+    }
+    if resp.etag.len() > 0 {
+        out.push_str("ETag: ")
+        out.push_str(resp.etag)
+        out.push_str("\r\n")
+    }
+    if resp.extra_headers.len() > 0 {
+        out.push_str(resp.extra_headers)
+    }
+    out.push_str("Content-Length: ")
+    out.push_str(std.text.show(resp.body.len()))
+    out.push_str("\r\n")
+    out.push_str("x-ms-request-id: ")
+    out.push_str(std.text.show(seq))
+    out.push_str("\r\n")
+    out.push_str("x-ms-version: 2019-02-02\r\n")
+    out.push_str("Date: ")
+    out.push_str(format_http_date(std.time.wall_ns()))
+    out.push_str("\r\n")
+    out.push_str("Connection: close\r\n\r\n")
+    if !head && resp.body.len() > 0 {
+        out.push_bytes(resp.body.view_of())
+    }
+    out
+}
+
+pub fn Step.of(err: std.sys.IoError) -> Step {
+    match err.kind {
+        .WouldBlock => .Blocked,
+        .Other(code) => if code == std.os.EINTR { .Blocked } else { .Failed },
+        _ => .Failed,
+    }
+}
+
+pub fn read_some(fd: i32, mut into: std.bytes.Bytes) -> Step needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let got: Step = try {
+        let n = std.sys.Net.recv_upto(f, mut into, 16384)?
+        if n == 0 { .Ended } else { .Moved(n) }
+    } catch { err => Step.of(err) }
+    let _ = std.os.into_raw(move f)
+    got
+}
+
+pub fn write_some(fd: i32, tx: std.bytes.Bytes, from: u64) -> Step needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let put: Step = try {
+        .Moved(std.sys.Net.send_from(f, tx, from)?)
+    } catch { err => Step.of(err) }
+    let _ = std.os.into_raw(move f)
+    put
+}
+
+pub fn close_fd(fd: i32) needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    std.sys.Net.close_quiet(move f)
+}
+
+pub fn watch_token(mut poll: std.sys.Poller, fd: i32, raw: u64, interest: std.sys.Interest) -> bool needs { std.sys.Poll } {
+    let token = std.sys.Token { raw: raw }
+    try {
+        std.sys.Poll.modify(mut poll, fd, token, interest)?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => {
+            try {
+                std.sys.Poll.register(mut poll, fd, token, interest)?
+                true
+            } catch {
+                std.sys.IoError { kind: _, path: _ } => false,
+            }
+        },
+    }
+}
+
+pub fn watch(mut poll: std.sys.Poller, fd: i32, interest: std.sys.Interest) -> bool needs { std.sys.Poll } {
+    watch_token(mut poll, fd, fd.to_u64() + 1, interest)
+}
+
+pub fn find_header_end(data: [u8]) -> Option<u64> {
+    if data.len() < 4 {
+        return .None
+    }
+    let i: u64 = 0
+    while i + 3 < data.len() {
+        if data[i] == 13 && data[i + 1] == 10 && data[i + 2] == 13 && data[i + 3] == 10 {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn strip_absolute_target(target: str) -> str {
+    let start: u64 = 0
+    if target.starts_with("http://") {
+        start = 7
+    } else if target.starts_with("https://") {
+        start = 8
+    }
+    if start > 0 {
+        let i = start
+        while i < target.len() {
+            if target.byte(i) == '/' {
+                return target[i..target.len()].clone()
+            }
+            i += 1
+        }
+        return "/"
+    }
+    target.clone()
+}
+
+pub fn parse_request(data: [u8]) -> ParseState {
+    let header_end = match find_header_end(data) {
+        .Some(value) => value,
+        .None => return .NeedMore,
+    }
+    let header_bytes = data[0..header_end]
+    let header_text: str = try {
+        std.text.from_utf8_slice(header_bytes)?
+    } catch {
+        std.Malformed { .. } => return .Bad { detail: "The HTTP request headers are not valid UTF-8." },
+    }
+    let lines = header_text.split("\r\n")
+    if lines.len() == 0 {
+        return .Bad { detail: "The HTTP request line is missing." }
+    }
+    let request_parts = lines[0].split(" ")
+    if request_parts.len() != 3 {
+        return .Bad { detail: "The HTTP request line is malformed." }
+    }
+    let method = request_parts[0].clone()
+    let raw_target = request_parts[1].clone()
+    let target = strip_absolute_target(raw_target)
+    let headers = Vec.new()
+    let content_length: u64 = 0
+    for i in 1..lines.len() {
+        let line = lines[i]
+        if line.len() == 0 {
+            continue
+        }
+        let colon = try { line.find(":")? } catch {
+            std.NotFound {} => return .Bad { detail: "An HTTP header is missing ':'." },
+        }
+        let name = ascii_lower(line[0..colon].trim())
+        let value = line[colon + 1..line.len()].trim().clone()
+        if name == "content-length" {
+            let parsed: u64 = try { std.num.parse_u64(value)? } catch {
+                std.Malformed { .. } => return .Bad { detail: "The Content-Length header is invalid." },
+                std.Overflow {} => return .Bad { detail: "The Content-Length header is too large." },
+            }
+            content_length = parsed
+        }
+        headers.push(Header { name: name, value: value })
+    }
+    let total = header_end + 4 + content_length
+    if data.len() < total {
+        return .NeedMore
+    }
+    let body_bytes = data[header_end + 4..total]
+    let body: str = try {
+        std.text.from_utf8_slice(body_bytes)?
+    } catch {
+        std.Malformed { .. } => return .Bad { detail: "The HTTP request body is not valid UTF-8." },
+    }
+    let question = try { target.find("?")? } catch { std.NotFound {} => std.u64.MAX }
+    let raw_path = if question == std.u64.MAX { target.clone() } else { target[0..question].clone() }
+    let raw_query = if question == std.u64.MAX { "" } else { target[question + 1..target.len()].clone() }
+    let query: Vec<QueryPair> = try {
+        parse_query(raw_query)?
+    } catch {
+        ApiError { status: _, code: _, message: detail } => return .Bad { detail: detail },
+    }
+    .Ready { request: HttpRequest { method: method, path: raw_path, query: query, headers: headers, body: body } }
+}
+
+pub fn request_header(req: HttpRequest, name: str) -> str {
+    let i: u64 = 0
+    while i < req.headers.len() {
+        if req.headers[i].name == name {
+            return req.headers[i].value.clone()
+        }
+        i += 1
+    }
+    ""
+}
+
+pub fn clone_request(r: HttpRequest) -> HttpRequest {
+    let headers = Vec.with_capacity(r.headers.len())
+    for h in r.headers {
+        headers.push(Header { name: h.name.clone(), value: h.value.clone() })
+    }
+    let query = Vec.with_capacity(r.query.len())
+    for q in r.query {
+        query.push(QueryPair { name: q.name.clone(), value: q.value.clone() })
+    }
+    HttpRequest {
+        method: r.method.clone(),
+        path: r.path.clone(),
+        query: query,
+        headers: headers,
+        body: r.body.clone(),
+    }
+}
+
+pub fn find_slash(s: str) -> u64 {
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == '/' {
+            return i
+        }
+        i += 1
+    }
+    s.len()
+}
+
+pub fn find_char(s: str, ch: u8) -> u64 {
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == ch {
+            return i
+        }
+        i += 1
+    }
+    s.len()
+}
+
+pub fn split_account_rest(path: str) -> (str, str) fails { ApiError } {
+    if path.len() < 2 || path.byte(0) != '/' {
+        fail err_route_not_found()
+    }
+    let after = path[1..path.len()]
+    let slash = find_slash(after)
+    let account_raw = if slash == after.len() { after } else { after[0..slash] }
+    let rest_raw = if slash == after.len() { "" } else { after[slash + 1..after.len()] }
+    let account = decode_path(account_raw)?
+    let rest = decode_path(rest_raw)?
+    if account.len() == 0 {
+        fail err_route_not_found()
+    }
+    (account, rest)
+}
+
+pub fn unescape_quotes(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '\'' && i + 1 < s.len() && s.byte(i + 1) == '\'' {
+            out.push_byte('\'')
+            i += 2
+        } else {
+            out.push_byte(c)
+            i += 1
+        }
+    }
+    out.to_str() ?? ""
+}
+
+pub fn parse_table_name_body(body: str) -> str fails { ApiError } {
+    let doc: std.json.Doc = try { std.json.Doc.parse(body)? } catch {
+        _ => fail err_bad_json(),
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        fail bad_request("JsonFormatNotSupported", "The request body must be a JSON object.")
+    }
+    let node_opt = root.get("TableName")
+    match node_opt {
+        .None => fail err_properties_need_value(),
+        .Some(node) => {
+            let kind = node.kind()
+            if !(kind is .Str) {
+                fail err_properties_need_value()
+            }
+            match node.as_str() {
+                .Some(v) => v,
+                .None => fail err_properties_need_value(),
+            }
+        },
+    }
+}
+
+pub fn decode_token(v: str) -> str {
+    try { percent_decode(v, false)? } catch { std.Malformed { .. } => v.clone() }
+}
+
+pub fn parse_top_param(req: HttpRequest) -> u64 fails { ApiError } {
+    let opt = query_find(req.query, "$$top")
+    let raw = match opt {
+        .None => return 1000,
+        .Some(v) => v.trim().clone(),
+    }
+    if raw.len() == 0 {
+        return 1000
+    }
+    let n: u64 = try { std.num.parse_u64(raw)? } catch {
+        std.Malformed { .. } => fail bad_request("InvalidInput", "The value for the $$top query parameter is invalid."),
+        std.Overflow {} => fail bad_request("InvalidInput", "The value for the $$top query parameter is invalid."),
+    }
+    if n > 1000 { 1000 } else { n }
+}
+
+pub fn handle_create_table(mut s: Store, account: str, req: HttpRequest) -> HttpResponse fails { ApiError } {
+    let name = parse_table_name_body(req.body)?
+    validate_table_name(name)?
+    s.create_table(account, name)?
+    let prefer = ascii_lower(request_header(req, "prefer"))
+    if prefer.contains("return-no-content") {
+        empty_response(204, "No Content", "", "Preference-Applied: return-no-content\r\n")
+    } else {
+        let body = render_table_created(name)
+        json_response(201, "Created", move body, "", "")
+    }
+}
+
+pub fn handle_query_tables(s: Store, account: str, req: HttpRequest) -> HttpResponse fails { ApiError } {
+    let filter_opt = query_find(req.query, "$$filter")
+    let filter = match filter_opt {
+        .Some(v) => if v.trim().len() == 0 { Filter.all() } else { parse_filter(v)? },
+        .None => Filter.all(),
+    }
+    let names = Vec.new()
+    let tables = s.tables.values_view()
+    let i: u64 = 0
+    while i < tables.len() {
+        let t = tables[i]
+        if t.account == account && filter_matches_table(filter, t.name) {
+            names.push(t.name.clone())
+        }
+        i += 1
+    }
+    names.sort()
+    let token_opt = query_find(req.query, "NextTableName")
+    let token = match token_opt {
+        .Some(v) => decode_token(v),
+        .None => "",
+    }
+    let has_token = token.len() > 0
+    let filtered = Vec.new()
+    let i2: u64 = 0
+    while i2 < names.len() {
+        if !has_token || !(std.text.cmp(names[i2], token) is .Less) {
+            filtered.push(names[i2].clone())
+        }
+        i2 += 1
+    }
+    let top = parse_top_param(req)?
+    let limit = if top < filtered.len() { top } else { filtered.len() }
+    let page = Vec.new()
+    let i3: u64 = 0
+    while i3 < limit {
+        page.push(filtered[i3].clone())
+        i3 += 1
+    }
+    let extra = ""
+    if top > 0 && filtered.len() > limit {
+        let next_name = filtered[limit].clone()
+        extra = "x-ms-continuation-NextTableName: ${percent_encode_component(next_name)}\r\n"
+    }
+    let body = render_table_query(page)
+    json_response(200, "OK", move body, "", extra)
+}
+
+pub fn handle_delete_table(mut s: Store, account: str, name: str) -> HttpResponse fails { ApiError } {
+    validate_table_name(name)?
+    s.delete_table(account, name)?
+    empty_response(204, "No Content", "", "")
+}
+
+pub fn handle_insert_entity(mut s: Store, account: str, table_name: str, req: HttpRequest, now_ns: i64) -> HttpResponse fails { ApiError } {
+    let parsed = parse_entity_props(req.body)?
+    if !parsed.has_pk || !parsed.has_rk {
+        fail err_properties_need_value()
+    }
+    validate_entity_key("PartitionKey", parsed.partition_key)?
+    validate_entity_key("RowKey", parsed.row_key)?
+    let entity = s.insert_entity_new(account, table_name, parsed.partition_key, parsed.row_key, parsed.props, now_ns)?
+    let prefer = ascii_lower(request_header(req, "prefer"))
+    if prefer.contains("return-no-content") {
+        empty_response(204, "No Content", entity.etag, "Preference-Applied: return-no-content\r\n")
+    } else {
+        let etag = entity.etag.clone()
+        let body = render_entity(entity, Vec.new(), false)
+        let extra = if prefer.contains("return-content") { "Preference-Applied: return-content\r\n" } else { "" }
+        json_response(201, "Created", move body, etag, extra)
+    }
+}
+
+pub fn handle_put_entity(mut s: Store, account: str, table_name: str, pk: str, rk: str, req: HttpRequest, replace: bool, now_ns: i64) -> HttpResponse fails { ApiError } {
+    let parsed = parse_entity_props(req.body)?
+    if parsed.has_pk && parsed.partition_key != pk {
+        fail invalid_input("The PartitionKey in the request body does not match the PartitionKey in the URL.")
+    }
+    if parsed.has_rk && parsed.row_key != rk {
+        fail invalid_input("The RowKey in the request body does not match the RowKey in the URL.")
+    }
+    validate_entity_key("PartitionKey", pk)?
+    validate_entity_key("RowKey", rk)?
+    let if_match = request_header(req, "if-match").trim().clone()
+    let if_none = request_header(req, "if-none-match").trim().clone()
+    let entity = s.put_entity(account, table_name, pk, rk, parsed.props, replace, if_match, if_none, now_ns)?
+    empty_response(204, "No Content", entity.etag, "")
+}
+
+pub fn handle_get_entity(s: Store, account: str, table_name: str, pk: str, rk: str, req: HttpRequest) -> HttpResponse fails { ApiError } {
+    validate_entity_key("PartitionKey", pk)?
+    validate_entity_key("RowKey", rk)?
+    let found = s.find_entity(account, table_name, pk, rk)?
+    let entity = match found {
+        .Some(e) => e,
+        .None => fail err_entity_not_found(),
+    }
+    let if_none = request_header(req, "if-none-match").trim().clone()
+    if if_none.len() > 0 {
+        let matched = if if_none == "*" { true } else { header_matches(if_none, entity.etag) }
+        if matched {
+            return empty_response(304, "Not Modified", entity.etag, "")
+        }
+    }
+    let if_match = request_header(req, "if-match").trim().clone()
+    if if_match.len() > 0 && if_match != "*" && !header_matches(if_match, entity.etag) {
+        fail err_condition_failed()
+    }
+    let select = parse_select(req.query)
+    let has_select = query_find(req.query, "$$select").is_some()
+    let etag = entity.etag.clone()
+    let body = render_entity(entity, select, has_select)
+    json_response(200, "OK", move body, etag, "")
+}
+
+pub fn handle_delete_entity(mut s: Store, account: str, table_name: str, pk: str, rk: str, req: HttpRequest) -> HttpResponse fails { ApiError } {
+    validate_entity_key("PartitionKey", pk)?
+    validate_entity_key("RowKey", rk)?
+    let if_match = request_header(req, "if-match").trim().clone()
+    if if_match.len() == 0 {
+        fail err_missing_header("If-Match")
+    }
+    let if_none = request_header(req, "if-none-match").trim().clone()
+    s.delete_entity_checked(account, table_name, pk, rk, if_match, if_none)?
+    empty_response(204, "No Content", "", "")
+}
+
+pub fn handle_query_entities(s: Store, account: str, table_name: str, req: HttpRequest) -> HttpResponse fails { ApiError } {
+    let filter_opt = query_find(req.query, "$$filter")
+    let filter = match filter_opt {
+        .Some(v) => if v.trim().len() == 0 { Filter.all() } else { parse_filter(v)? },
+        .None => Filter.all(),
+    }
+    let select = parse_select(req.query)
+    let has_select = query_find(req.query, "$$select").is_some()
+    let top = parse_top_param(req)?
+    let npk_opt = query_find(req.query, "NextPartitionKey")
+    let nrk_opt = query_find(req.query, "NextRowKey")
+    let token_pk = match npk_opt {
+        .Some(v) => if v.len() > 0 { decode_token(v) } else { "" },
+        .None => "",
+    }
+    let token_rk = match nrk_opt {
+        .Some(v) => if v.len() > 0 { decode_token(v) } else { "" },
+        .None => "",
+    }
+    let has_token = token_pk.len() > 0 || token_rk.len() > 0
+    let key = table_map_key(account, table_name)
+    let table_opt = s.tables.get_view(key)
+    let table = match table_opt {
+        .Some(t) => t,
+        .None => fail err_table_not_found(),
+    }
+    let matched = Vec.new()
+    let i: u64 = 0
+    while i < table.entities.len() {
+        let e = table.entities[i]
+        if filter.matches(e) {
+            if !has_token || !entity_before(e, token_pk, token_rk) {
+                matched.push(clone_entity(e))
+            }
+        }
+        i += 1
+    }
+    sort_entities(mut matched)
+    let limit = if top < matched.len() { top } else { matched.len() }
+    let page = Vec.new()
+    let i2: u64 = 0
+    while i2 < limit {
+        page.push(clone_entity(matched[i2]))
+        i2 += 1
+    }
+    let extra = ""
+    if top > 0 && matched.len() > limit {
+        let next = matched[limit]
+        let epk = percent_encode_component(next.partition_key)
+        let erk = percent_encode_component(next.row_key)
+        extra = "x-ms-continuation-NextPartitionKey: ${epk}\r\nx-ms-continuation-NextRowKey: ${erk}\r\n"
+    }
+    let body = render_entity_set(page, select, has_select)
+    json_response(200, "OK", move body, "", extra)
+}
+
+pub fn route_rest(mut s: Store, account: str, rest: str, req: HttpRequest, now_ns: i64) -> HttpResponse fails { ApiError } {
+    let method = req.method.clone()
+    if rest == "Tables" {
+        if method == "GET" {
+            return handle_query_tables(s, account, req)?
+        }
+        if method == "POST" {
+            return handle_create_table(mut s, account, req)?
+        }
+        fail err_method_not_allowed()
+    }
+    if rest.starts_with("Tables('") && rest.ends_with("')") && rest.len() >= 10 {
+        let raw_name = rest[8..rest.len() - 2]
+        let table_name = unescape_quotes(raw_name)
+        if method == "DELETE" {
+            return handle_delete_table(mut s, account, table_name)?
+        }
+        let comp = query_find(req.query, "comp")
+        if comp is .Some(c) && c == "acl" {
+            fail err_not_implemented("Stored access policies are not implemented by this emulator.")
+        }
+        fail err_method_not_allowed()
+    }
+    if rest == "$$batch" {
+        if method == "POST" {
+            return handle_batch(mut s, account, req, now_ns)?
+        }
+        fail err_method_not_allowed()
+    }
+    if rest.len() == 0 {
+        fail err_route_not_found()
+    }
+    let paren = find_char(rest, '(')
+    if paren == rest.len() {
+        let table_name = rest.clone()
+        if method == "POST" {
+            return handle_insert_entity(mut s, account, table_name, req, now_ns)?
+        }
+        if method == "GET" {
+            return handle_query_entities(s, account, table_name, req)?
+        }
+        fail err_method_not_allowed()
+    }
+    if !rest.ends_with(")") {
+        fail err_route_not_found()
+    }
+    let table_name = rest[0..paren].clone()
+    let key_expr = rest[paren + 1..rest.len() - 1].clone()
+    if key_expr.len() == 0 {
+        if method == "GET" {
+            return handle_query_entities(s, account, table_name, req)?
+        }
+        fail err_method_not_allowed()
+    }
+    let (pk, rk) = parse_entity_keys(key_expr)?
+    if method == "GET" {
+        return handle_get_entity(s, account, table_name, pk, rk, req)?
+    }
+    if method == "PUT" {
+        return handle_put_entity(mut s, account, table_name, pk, rk, req, true, now_ns)?
+    }
+    if method == "PATCH" {
+        return handle_put_entity(mut s, account, table_name, pk, rk, req, false, now_ns)?
+    }
+    if method == "DELETE" {
+        return handle_delete_entity(mut s, account, table_name, pk, rk, req)?
+    }
+    fail err_method_not_allowed()
+}
+
+pub fn find_sub(haystack: str, needle: str, from: u64) -> Option<u64> {
+    if needle.len() == 0 {
+        return .Some(from)
+    }
+    if haystack.len() < needle.len() || from + needle.len() > haystack.len() {
+        return .None
+    }
+    let i = from
+    while i + needle.len() <= haystack.len() {
+        let j: u64 = 0
+        let ok = true
+        while j < needle.len() {
+            if haystack.byte(i + j) != needle.byte(j) {
+                ok = false
+                j = needle.len()
+            } else {
+                j += 1
+            }
+        }
+        if ok {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn parse_batch_requests(body: str) -> Vec<HttpRequest> fails { ApiError } {
+    let out = Vec.new()
+    let marker = "Content-Type: application/http"
+    let cursor: u64 = 0
+    let keep = true
+    while keep {
+        let found = find_sub(body, marker, cursor)
+        let m = match found {
+            .Some(v) => v,
+            .None => break,
+        }
+        let after_marker = m + marker.len()
+        let sep_opt = find_sub(body, "\r\n\r\n", after_marker)
+        let sep = match sep_opt {
+            .Some(v) => v,
+            .None => fail invalid_input("The batch request body is malformed."),
+        }
+        let start = sep + 4
+        if start >= body.len() {
+            fail invalid_input("The batch request body is malformed.")
+        }
+        let remaining = body[start..body.len()]
+        let rem_bytes: [u8] = remaining
+        match parse_request(rem_bytes) {
+            .Ready { request: request } => {
+                let hlen = match find_header_end(rem_bytes) {
+                    .Some(v) => v,
+                    .None => fail invalid_input("The batch request body is malformed."),
+                }
+                let consumed = hlen + 4 + request.body.len()
+                out.push(request)
+                cursor = start + consumed
+            },
+            .Bad { detail: detail } => fail invalid_input("The batch request contains a malformed operation: ${detail}"),
+            .NeedMore => fail invalid_input("The batch request contains an incomplete operation."),
+        }
+    }
+    if out.len() == 0 {
+        fail invalid_input("The batch request does not contain any operations.")
+    }
+    out
+}
+
+pub fn batch_target_info(path: str) -> (str, str, str, bool) fails { ApiError } {
+    let (account, rest) = split_account_rest(path)?
+    if rest.len() == 0 || rest == "Tables" || rest == "$$batch" || rest.starts_with("Tables('") {
+        fail invalid_input("The batch request contains an invalid operation path.")
+    }
+    let paren = find_char(rest, '(')
+    if paren == rest.len() {
+        return (account, rest.clone(), "", false)
+    }
+    if !rest.ends_with(")") {
+        fail invalid_input("The batch request contains an invalid operation path.")
+    }
+    let table = rest[0..paren].clone()
+    let key_expr = rest[paren + 1..rest.len() - 1].clone()
+    if key_expr.len() == 0 {
+        return (account, table, "", false)
+    }
+    let (pk, _rk) = parse_entity_keys(key_expr)?
+    (account, table, pk, true)
+}
+
+pub fn build_batch_success(etags: Vec<str>, seq: u64) -> HttpResponse {
+    let outer = "batchresponse_${seq}"
+    let inner = "changesetresponse_${seq}"
+    let out = std.bytes.Bytes.with_capacity(512 + etags.len() * 256)
+    out.push_str("--${outer}\r\n")
+    out.push_str("Content-Type: multipart/mixed; boundary=${inner}\r\n\r\n")
+    let i: u64 = 0
+    while i < etags.len() {
+        out.push_str("--${inner}\r\n")
+        out.push_str("Content-Type: application/http\r\n")
+        out.push_str("Content-Transfer-Encoding: binary\r\n")
+        out.push_str("Content-ID: ${i}\r\n\r\n")
+        out.push_str("HTTP/1.1 204 No Content\r\n")
+        if etags[i].len() > 0 {
+            out.push_str("ETag: ${etags[i]}\r\n")
+        }
+        out.push_str("x-ms-request-id: ${seq}\r\n")
+        out.push_str("x-ms-version: 2019-02-02\r\n")
+        out.push_str("Content-Length: 0\r\n\r\n")
+        out.push_str("\r\n")
+        i += 1
+    }
+    out.push_str("--${inner}--\r\n\r\n")
+    out.push_str("--${outer}--\r\n")
+    HttpResponse {
+        status: 202,
+        reason: "Accepted",
+        content_type: "multipart/mixed; boundary=${outer}",
+        body: out,
+        etag: "",
+        extra_headers: "",
+    }
+}
+
+pub fn build_batch_error(status: u16, code: str, message: str, index: u64, seq: u64) -> HttpResponse {
+    let err = ApiError { status: status, code: code.clone(), message: "${index}:${message}" }
+    let body = render_error(err)
+    let outer = "batchresponse_${seq}"
+    let inner = "changesetresponse_${seq}"
+    let out = std.bytes.Bytes.with_capacity(512 + body.len())
+    out.push_str("--${outer}\r\n")
+    out.push_str("Content-Type: multipart/mixed; boundary=${inner}\r\n\r\n")
+    out.push_str("--${inner}\r\n")
+    out.push_str("Content-Type: application/http\r\n")
+    out.push_str("Content-Transfer-Encoding: binary\r\n")
+    out.push_str("Content-ID: 0\r\n\r\n")
+    out.push_str("HTTP/1.1 ${status} ${status_reason(status)}\r\n")
+    out.push_str("Content-Type: application/json;odata=minimalmetadata; charset=utf-8\r\n")
+    out.push_str("Content-Length: ${body.len()}\r\n")
+    out.push_str("x-ms-error-code: ${code}\r\n")
+    out.push_str("x-ms-request-id: ${seq}\r\n")
+    out.push_str("x-ms-version: 2019-02-02\r\n\r\n")
+    out.push_bytes(body.view_of())
+    out.push_str("\r\n--${inner}--\r\n\r\n")
+    out.push_str("--${outer}--\r\n")
+    HttpResponse {
+        status: 202,
+        reason: "Accepted",
+        content_type: "multipart/mixed; boundary=${outer}",
+        body: out,
+        etag: "",
+        extra_headers: "",
+    }
+}
+
+pub fn handle_batch(mut s: Store, account: str, req: HttpRequest, now_ns: i64) -> HttpResponse fails { ApiError } {
+    let content_type = ascii_lower(request_header(req, "content-type"))
+    if !content_type.starts_with("multipart/mixed") {
+        fail invalid_input("A batch request must have a multipart/mixed Content-Type.")
+    }
+    if req.body.len() > 4194304 {
+        fail api_error(413, "RequestBodyTooLarge", "The batch request body is larger than the maximum allowed size of 4 MiB.")
+    }
+    let ops = parse_batch_requests(req.body)?
+    if ops.len() > 100 {
+        fail bad_request("InvalidInput", "A batch request can contain at most 100 operations.")
+    }
+    let first_table = ""
+    let first_pk = ""
+    let has_first = false
+    let has_first_pk = false
+    let i: u64 = 0
+    while i < ops.len() {
+        let op = ops[i]
+        if !(op.method == "POST" || op.method == "PUT" || op.method == "PATCH" || op.method == "DELETE") {
+            fail invalid_input("Only insert, update, upsert, and delete operations are supported in a batch transaction.")
+        }
+        let info = batch_target_info(op.path)?
+        let acc = info.0
+        let table = info.1
+        let pk = info.2
+        let has_pk = info.3
+        if acc != account {
+            fail invalid_input("All operations in a batch must target the same account.")
+        }
+        if table.len() == 0 {
+            fail invalid_input("The batch request contains an invalid operation path.")
+        }
+        if op.method == "POST" && !has_pk {
+            let parsed_opt: Option<ParsedEntity> = try { .Some(parse_entity_props(op.body)?) } catch {
+                ApiError { status: _, code: _, message: _ } => .None,
+            }
+            match parsed_opt {
+                .Some(parsed) => {
+                    if parsed.has_pk {
+                        pk = parsed.partition_key
+                        has_pk = true
+                    }
+                },
+                .None => {},
+            }
+        }
+        if !has_first {
+            first_table = table
+            has_first = true
+        } else if table != first_table {
+            fail invalid_input("All operations in a batch must target the same table.")
+        }
+        if has_pk {
+            if !has_first_pk {
+                first_pk = pk
+                has_first_pk = true
+            } else if pk != first_pk {
+                fail invalid_input("All operations in a batch must target the same partition.")
+            }
+        }
+        i += 1
+    }
+    let snapshot = s.table_snapshot(account, first_table)
+    let etags = Vec.new()
+    let failed = false
+    let fail_status: u16 = 0
+    let fail_code = ""
+    let fail_msg = ""
+    let fail_index: u64 = 0
+    let j: u64 = 0
+    while j < ops.len() && !failed {
+        let op = clone_request(ops[j])
+        let result: Option<HttpResponse> = try {
+            .Some(route(mut s, op, now_ns)?)
+        } catch {
+            err => {
+                failed = true
+                fail_status = err.status
+                fail_code = err.code.clone()
+                fail_msg = err.message.clone()
+                fail_index = j
+                .None
+            },
+        }
+        match result {
+            .Some(resp) => {
+                etags.push(resp.etag.clone())
+                j += 1
+            },
+            .None => {},
+        }
+    }
+    let seq = s.next_token()
+    if failed {
+        s.restore_table(account, first_table, snapshot)
+        return build_batch_error(fail_status, fail_code, fail_msg, fail_index, seq)
+    }
+    build_batch_success(etags, seq)
+}
+
+pub fn route(mut s: Store, req: HttpRequest, now_ns: i64) -> HttpResponse fails { ApiError } {
+    if req.path == "/" || req.path == "/health" {
+        let out = std.bytes.Bytes.with_capacity(32)
+        out.push_str("{\"service\":\"tables\"}")
+        return json_response(200, "OK", out, "", "")
+    }
+    let (account, rest) = split_account_rest(req.path)?
+    route_rest(mut s, account, rest, req, now_ns)?
+}
+
+pub fn handle(mut srv: Server, req: HttpRequest) -> std.bytes.Bytes needs { std.sys.Clock } {
+    let now_ns = std.time.wall_ns()
+    let head = req.method == "HEAD"
+    let resp = try {
+        route(mut srv.store, req, now_ns)?
+    } catch {
+        err => error_response(err),
+    }
+    if head {
+        let seq = srv.store.next_token()
+        return render_http_response(resp, true, seq)
+    }
+    let seq = srv.store.next_token()
+    render_http_response(resp, false, seq)
+}
+
+pub fn process_inbox(mut srv: Server, mut c: Conn) needs { std.sys.Clock } {
+    if c.responded {
+        return
+    }
+    match parse_request(c.inbox.view_of()) {
+        .NeedMore => {},
+        .Bad { detail: detail } => {
+            let resp = error_response(bad_request("InvalidInput", detail))
+            let seq = srv.store.next_token()
+            let bytes = render_http_response(resp, false, seq)
+            c.outbox.push_bytes(bytes.view_of())
+            c.responded = true
+        },
+        .Ready { request: req } => {
+            let bytes = handle(mut srv, req)
+            c.outbox.push_bytes(bytes.view_of())
+            c.responded = true
+        },
+    }
+}
+
+pub fn flush(mut poll: std.sys.Poller, fd: i32, mut c: Conn) -> bool needs { std.sys.Poll, std.sys.Net } {
+    let sent: Step = loop (at: u64 = 0) {
+        if at == c.outbox.len() {
+            break .Moved(at)
+        }
+        match write_some(fd, c.outbox, at) {
+            .Moved(n) => continue(at + n),
+            .Blocked => break .Moved(at),
+            _ => break .Failed,
+        }
+    }
+    match sent {
+        .Moved(n) => {
+            c.outbox.consume(n)
+            if c.outbox.len() == 0 {
+                return !c.responded
+            }
+            watch(mut poll, fd, std.sys.Interest.of(.Writable))
+        },
+        _ => false,
+    }
+}
+
+pub fn hang_up(mut s: Server, mut poll: std.sys.Poller, fd: i32) needs { std.sys.Poll, std.sys.Net } {
+    let _ = s.conns.remove(fd)
+    std.sys.Poll.deregister(mut poll, fd) ?? ()
+    close_fd(fd)
+}
+
+pub fn accept_all(mut s: Server, mut poll: std.sys.Poller, listener: i32) needs { std.sys.Poll, std.sys.Net } {
+    loop {
+        let l = std.os.from_raw(listener)
+        let next: Option<std.os.Fd> = try {
+            .Some(std.sys.Net.accept_nonblocking(l)?)
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => .None,
+        }
+        let _ = std.os.into_raw(move l)
+        match next {
+            .None => break,
+            .Some(client) => {
+                let fd = std.os.into_raw(move client)
+                if watch(mut poll, fd, std.sys.Interest.of(.Readable)) {
+                    s.conns.insert(fd, Conn.new())
+                } else {
+                    close_fd(fd)
+                }
+                continue
+            },
+        }
+    }
+}
+
+pub fn on_client(mut s: Server, mut poll: std.sys.Poller, fd: i32, writable: bool, dead: bool) needs { std.sys.Poll, std.sys.Net, std.sys.Clock } {
+    if !s.conns.contains(fd) {
+        return
+    }
+    if dead {
+        hang_up(mut s, mut poll, fd)
+        return
+    }
+    let held = s.conns.remove(fd)
+    let .Some(c) = held else { return }
+    let open = if writable {
+        flush(mut poll, fd, mut c)
+    } else {
+        match read_some(fd, mut c.inbox) {
+            .Moved(_) => {
+                process_inbox(mut s, mut c)
+                if c.responded {
+                    flush(mut poll, fd, mut c)
+                } else {
+                    watch(mut poll, fd, std.sys.Interest.of(.Readable))
+                }
+            },
+            .Blocked => watch(mut poll, fd, std.sys.Interest.of(.Readable)),
+            _ => false,
+        }
+    }
+    if open {
+        s.conns.insert(fd, move c)
+    } else {
+        std.sys.Poll.deregister(mut poll, fd) ?? ()
+        close_fd(fd)
+    }
+}
+
+pub fn run(listener: i32, mut poll: std.sys.Poller, mut s: Server) -> std.sys.IoError needs { std.sys.Poll, std.sys.Net, std.sys.Clock } {
+    let watched = watch_token(mut poll, listener, LISTENER, std.sys.Interest.of(.Readable))
+    if !watched {
+        return std.sys.io(std.sys.IoKind.Invalid, "listener")
+    }
+    let ready = Vec.with_capacity(std.sys.POLL_BATCH)
+    loop {
+        let failed: Option<std.sys.IoError> = try {
+            let _ = std.sys.Poll.wait(mut poll, mut ready, .None)?
+            for i in 0..ready.len() {
+                let ev = ready[i]
+                if ev.token.raw == LISTENER {
+                    accept_all(mut s, mut poll, listener)
+                } else {
+                    on_client(mut s, mut poll, (ev.token.raw - 1).to_i32(), ev.writable, ev.hangup || ev.error)
+                }
+            }
+            .None
+        } catch {
+            err => .Some(err),
+        }
+        match failed {
+            .Some(value) => break value,
+            .None => continue,
+        }
+    }
+}
+
+pub fn serve(host_bits: u32, port: u16) needs { std.sys.Poll, std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(host_bits), port)
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true })?
+    let blocked: Option<std.sys.IoError> = try {
+        std.sys.Net.set_nonblocking(listener, true)?
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    let raw = std.os.into_raw(move listener)
+    if blocked is .Some(value) {
+        close_fd(raw)
+        fail value
+    }
+    let poll: Option<std.sys.Poller> = try {
+        .Some(std.sys.Poll.open()?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => .None,
+    }
+    match poll {
+        .None => {
+            close_fd(raw)
+            fail std.sys.io(std.sys.IoKind.Invalid, "poll")
+        },
+        .Some(queue) => {
+            let q = queue
+            let state = Server.new()
+            let stopped = run(raw, mut q, mut state)
+            std.sys.Poll.close(mut q) ?? ()
+            close_fd(raw)
+            fail stopped
+        },
+    }
+}
+
+pub fn env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(value) => if value.len() > 0 { value } else { fallback.clone() },
+        .None => fallback.clone(),
+    }
+}
+
+pub fn parse_port_text(text: str) -> u64 {
+    let n = try { std.num.parse_u64(text.trim())? } catch {
+        std.Malformed { .. } => 0,
+        std.Overflow {} => 0,
+    }
+    if n == 0 || n > 65535 { 0 } else { n }
+}
+
+pub fn configured_port() -> u64 needs { std.sys.Env } {
+    let env_port = std.sys.Env.var("TABLES_PORT")
+    let text = match env_port {
+        .Some(value) => value,
+        .None => env_or("PORT", DEFAULT_PORT),
+    }
+    parse_port_text(text)
+}
+
+pub fn configured_port_from(args: Vec<str>) -> u64 needs { std.sys.Env } {
+    let port = configured_port()
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        if (a == "--port" || a == "-p") && i + 1 < args.len() {
+            port = parse_port_text(args[i + 1])
+            i += 2
+        } else if a.starts_with("--port=") {
+            let eq = try { a.find("=")? } catch { std.NotFound {} => a.len() }
+            port = parse_port_text(a[eq + 1..a.len()])
+            i += 1
+        } else {
+            i += 1
+        }
+    }
+    port
+}
+
+pub fn parse_host_text(text: str) -> u32 {
+    let ip = try { std.sys.Ipv4Addr.parse(text.trim())? } catch {
+        std.Malformed { .. } => std.sys.Ipv4Addr.from_bits(LOOPBACK),
+    }
+    std.sys.Ipv4Addr.bits(ip)
+}
+
+pub fn configured_host() -> u32 needs { std.sys.Env } {
+    parse_host_text(env_or("TABLES_HOST", "127.0.0.1"))
+}
+
+pub fn configured_host_from(args: Vec<str>) -> u32 needs { std.sys.Env } {
+    let host = configured_host()
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        if (a == "--host" || a == "-h") && i + 1 < args.len() {
+            host = parse_host_text(args[i + 1])
+            i += 2
+        } else if a.starts_with("--host=") {
+            let eq = try { a.find("=")? } catch { std.NotFound {} => a.len() }
+            host = parse_host_text(a[eq + 1..a.len()])
+            i += 1
+        } else {
+            i += 1
+        }
+    }
+    host
+}
+
+pub fn has_help_arg(args: Vec<str>) -> bool {
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--help" || a == "-h" || a == "--version" {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Net, std.sys.Clock } {
+    let args = std.os.args()
+    if has_help_arg(args) {
+        std.sys.Stdio.write_out("tables emulator (in-memory Azure Table Storage server)\n\nusage: tables [--host ADDR] [--port PORT]\n\nenv: TABLES_HOST (default 127.0.0.1), TABLES_PORT (default 10002)\n") ?? ()
+        return 0
+    }
+    let port = configured_port_from(args)
+    if port == 0 {
+        std.sys.Stdio.eprintln("tables: TABLES_PORT must be 1 to 65535")
+        return 1
+    }
+    let host = configured_host_from(args)
+    let bind_error: Option<std.sys.IoError> = try {
+        let _ = serve(host, port.to_u16())?
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    match bind_error {
+        .Some(err) => {
+            std.sys.Stdio.eprintln("tables: $err")
+            return 1
+        },
+        .None => {
+            std.sys.Stdio.eprintln("tables: stopped")
+            return 1
+        },
+    }
+}

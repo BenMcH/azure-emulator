@@ -1,0 +1,669 @@
+namespace tables
+
+pub enum FNode {
+    Null
+    Bool(bool)
+    Num { is_double: bool, f: f64, i: i64 }
+    Str(str)
+    Date(str)
+    Guid(str)
+    Bin(str)
+    Prop(str)
+    Or(u64, u64)
+    And(u64, u64)
+    Not(u64)
+    Cmp { op: str, left: u64, right: u64 }
+    Call { name: str, args: Vec<u64> }
+}
+
+pub struct Filter {
+    nodes: Vec<FNode>,
+    root: u64,
+}
+
+pub enum FVal {
+    Null
+    Bool(bool)
+    Int(i64)
+    Dbl(f64)
+    Str(str)
+    Date(str)
+    Guid(str)
+    Bin(str)
+}
+
+pub struct FParser {
+    src: str,
+    pos: u64,
+    nodes: Vec<FNode>,
+}
+
+pub fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+pub fn ascii_upper_byte(b: u8) -> u8 {
+    if b >= 'a' && b <= 'z' { b - 32 } else { b }
+}
+
+pub fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        out.push_byte(ascii_lower_byte(s.byte(i)))
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+pub fn ascii_upper(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        out.push_byte(ascii_upper_byte(s.byte(i)))
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+fn is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+fn is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+fn is_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+fn is_ident_start(b: u8) -> bool {
+    is_alpha(b) || b == '_' || b == '$'
+}
+
+fn is_ident_char(b: u8) -> bool {
+    is_alpha(b) || is_digit(b) || b == '_' || b == '$'
+}
+
+fn skip_ws(mut p: FParser) {
+    while p.pos < p.src.len() && is_ws(p.src.byte(p.pos)) {
+        p.pos += 1
+    }
+}
+
+fn push_node(mut p: FParser, move node: FNode) -> u64 {
+    let idx = p.nodes.len()
+    p.nodes.push(node)
+    idx
+}
+
+fn starts_keyword(p: FParser, word: str) -> bool {
+    let n = word.len()
+    if p.pos + n > p.src.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < n {
+        if ascii_lower_byte(p.src.byte(p.pos + i)) != word.byte(i) {
+            return false
+        }
+        i += 1
+    }
+    if p.pos + n < p.src.len() && is_ident_char(p.src.byte(p.pos + n)) {
+        return false
+    }
+    true
+}
+
+fn match_keyword(mut p: FParser, word: str) -> bool {
+    if starts_keyword(p, word) {
+        p.pos += word.len()
+        true
+    } else {
+        false
+    }
+}
+
+fn parse_quoted(mut p: FParser) -> str fails { ApiError } {
+    skip_ws(mut p)
+    if p.pos >= p.src.len() || p.src.byte(p.pos) != '\'' {
+        fail bad_request("InvalidInput", "The filter expression contains an invalid string literal.")
+    }
+    p.pos += 1
+    let out = std.bytes.Bytes.with_capacity(16)
+    while p.pos < p.src.len() {
+        let c = p.src.byte(p.pos)
+        if c == '\'' {
+            if p.pos + 1 < p.src.len() && p.src.byte(p.pos + 1) == '\'' {
+                out.push_byte('\'')
+                p.pos += 2
+            } else {
+                p.pos += 1
+                return out.to_str() ?? ""
+            }
+        } else {
+            out.push_byte(c)
+            p.pos += 1
+        }
+    }
+    fail bad_request("InvalidInput", "The filter expression contains an unterminated string literal.")
+}
+
+fn parse_number(mut p: FParser) -> u64 fails { ApiError } {
+    let start = p.pos
+    if p.src.byte(p.pos) == '-' {
+        p.pos += 1
+    }
+    let digits: u64 = 0
+    while p.pos < p.src.len() && is_digit(p.src.byte(p.pos)) {
+        digits += 1
+        p.pos += 1
+    }
+    if digits == 0 {
+        fail bad_request("InvalidInput", "The filter expression contains an invalid number.")
+    }
+    let is_double = false
+    if p.pos < p.src.len() && p.src.byte(p.pos) == '.' {
+        is_double = true
+        p.pos += 1
+        while p.pos < p.src.len() && is_digit(p.src.byte(p.pos)) {
+            p.pos += 1
+        }
+    }
+    if p.pos < p.src.len() && (p.src.byte(p.pos) == 'e' || p.src.byte(p.pos) == 'E') {
+        is_double = true
+        p.pos += 1
+        if p.pos < p.src.len() && (p.src.byte(p.pos) == '+' || p.src.byte(p.pos) == '-') {
+            p.pos += 1
+        }
+        let exp_digits: u64 = 0
+        while p.pos < p.src.len() && is_digit(p.src.byte(p.pos)) {
+            exp_digits += 1
+            p.pos += 1
+        }
+        if exp_digits == 0 {
+            fail bad_request("InvalidInput", "The filter expression contains an invalid number.")
+        }
+    }
+    let num_end = p.pos
+    if p.pos < p.src.len() {
+        let s = p.src.byte(p.pos)
+        if s == 'l' || s == 'L' {
+            p.pos += 1
+        } else if s == 'd' || s == 'D' || s == 'f' || s == 'F' {
+            is_double = true
+            p.pos += 1
+        }
+    }
+    let text = p.src[start..num_end].clone()
+    if is_double {
+        let v: f64 = try { std.num.parse_f64(text)? } catch { _ => fail bad_request("InvalidInput", "The filter expression contains an invalid number.") }
+        push_node(mut p, FNode.Num { is_double: true, f: v, i: 0 })
+    } else {
+        let v: i64 = try { std.num.parse_i64(text)? } catch { _ => fail bad_request("InvalidInput", "The filter expression contains an invalid integer.") }
+        push_node(mut p, FNode.Num { is_double: false, f: 0.0, i: v })
+    }
+}
+
+fn parse_primary(mut p: FParser) -> u64 fails { ApiError } {
+    skip_ws(mut p)
+    if p.pos >= p.src.len() {
+        fail bad_request("InvalidInput", "The filter expression ended unexpectedly.")
+    }
+    let c = p.src.byte(p.pos)
+    if c == '(' {
+        p.pos += 1
+        let inner = parse_or(mut p)?
+        skip_ws(mut p)
+        if p.pos >= p.src.len() || p.src.byte(p.pos) != ')' {
+            fail bad_request("InvalidInput", "The filter expression has an unbalanced parenthesis.")
+        }
+        p.pos += 1
+        return inner
+    }
+    if c == '\'' {
+        let s = parse_quoted(mut p)?
+        return push_node(mut p, FNode.Str(s))
+    }
+    if is_digit(c) || (c == '-' && p.pos + 1 < p.src.len() && is_digit(p.src.byte(p.pos + 1))) {
+        return parse_number(mut p)?
+    }
+    if is_ident_start(c) {
+        let start = p.pos
+        while p.pos < p.src.len() && is_ident_char(p.src.byte(p.pos)) {
+            p.pos += 1
+        }
+        let raw = p.src[start..p.pos].clone()
+        let low = ascii_lower(raw)
+        if low == "true" {
+            return push_node(mut p, FNode.Bool(true))
+        }
+        if low == "false" {
+            return push_node(mut p, FNode.Bool(false))
+        }
+        if low == "null" {
+            return push_node(mut p, FNode.Null)
+        }
+        let is_typed = (low == "datetime" || low == "guid" || low == "x" || low == "binary")
+        if is_typed && p.pos < p.src.len() && p.src.byte(p.pos) == '\'' {
+            let literal = parse_quoted(mut p)?
+            if low == "datetime" {
+                return push_node(mut p, FNode.Date(literal))
+            }
+            if low == "guid" {
+                return push_node(mut p, FNode.Guid(literal))
+            }
+            return push_node(mut p, FNode.Bin(literal))
+        }
+        skip_ws(mut p)
+        if p.pos < p.src.len() && p.src.byte(p.pos) == '(' {
+            p.pos += 1
+            let args = Vec.new()
+            skip_ws(mut p)
+            if p.pos < p.src.len() && p.src.byte(p.pos) == ')' {
+                p.pos += 1
+            } else {
+                let more = true
+                while more {
+                    let arg = parse_primary(mut p)?
+                    args.push(arg)
+                    skip_ws(mut p)
+                    if p.pos < p.src.len() && p.src.byte(p.pos) == ',' {
+                        p.pos += 1
+                    } else if p.pos < p.src.len() && p.src.byte(p.pos) == ')' {
+                        p.pos += 1
+                        more = false
+                    } else {
+                        fail bad_request("InvalidInput", "The filter expression has an invalid function call.")
+                    }
+                }
+            }
+            return push_node(mut p, FNode.Call { name: low, args: args })
+        }
+        return push_node(mut p, FNode.Prop(raw.clone()))
+    }
+    fail bad_request("InvalidInput", "The filter expression contains an unexpected character.")
+}
+
+fn parse_comparison(mut p: FParser) -> u64 fails { ApiError } {
+    let left = parse_primary(mut p)?
+    skip_ws(mut p)
+    let op = ""
+    if match_keyword(mut p, "eq") {
+        op = "eq"
+    } else if match_keyword(mut p, "ne") {
+        op = "ne"
+    } else if match_keyword(mut p, "gt") {
+        op = "gt"
+    } else if match_keyword(mut p, "ge") {
+        op = "ge"
+    } else if match_keyword(mut p, "lt") {
+        op = "lt"
+    } else if match_keyword(mut p, "le") {
+        op = "le"
+    }
+    if op.len() > 0 {
+        let right = parse_primary(mut p)?
+        push_node(mut p, FNode.Cmp { op: op.clone(), left: left, right: right })
+    } else {
+        left
+    }
+}
+
+fn parse_not(mut p: FParser) -> u64 fails { ApiError } {
+    skip_ws(mut p)
+    if match_keyword(mut p, "not") {
+        let inner = parse_not(mut p)?
+        return push_node(mut p, FNode.Not(inner))
+    }
+    parse_comparison(mut p)?
+}
+
+fn parse_and(mut p: FParser) -> u64 fails { ApiError } {
+    let result = parse_not(mut p)?
+    let more = true
+    while more {
+        skip_ws(mut p)
+        if match_keyword(mut p, "and") {
+            let right = parse_not(mut p)?
+            result = push_node(mut p, FNode.And(result, right))
+        } else {
+            more = false
+        }
+    }
+    result
+}
+
+fn parse_or(mut p: FParser) -> u64 fails { ApiError } {
+    let result = parse_and(mut p)?
+    let more = true
+    while more {
+        skip_ws(mut p)
+        if match_keyword(mut p, "or") {
+            let right = parse_and(mut p)?
+            result = push_node(mut p, FNode.Or(result, right))
+        } else {
+            more = false
+        }
+    }
+    result
+}
+
+pub fn parse_filter(src: str) -> Filter fails { ApiError } {
+    let p = FParser { src: src.clone(), pos: 0, nodes: Vec.new() }
+    let root = parse_or(mut p)?
+    skip_ws(mut p)
+    if p.pos < p.src.len() {
+        fail bad_request("InvalidInput", "The filter expression is not valid.")
+    }
+    Filter { nodes: p.nodes, root: root }
+}
+
+pub fn Filter.all() -> Filter {
+    let nodes = Vec.new()
+    nodes.push(FNode.Bool(true))
+    Filter { nodes: nodes, root: 0 }
+}
+
+fn prop_val(e: Entity, name: str) -> FVal {
+    if name == "PartitionKey" {
+        return FVal.Str(e.partition_key.clone())
+    }
+    if name == "RowKey" {
+        return FVal.Str(e.row_key.clone())
+    }
+    if name == "Timestamp" {
+        return FVal.Date(e.timestamp.clone())
+    }
+    let i: u64 = 0
+    while i < e.props.len() {
+        let p = e.props[i]
+        if p.name == name {
+            if p.edm_type == "Edm.String" {
+                return FVal.Str(p.text.clone())
+            }
+            if p.edm_type == "Edm.Boolean" {
+                return FVal.Bool(p.text == "true")
+            }
+            if p.edm_type == "Edm.Int32" || p.edm_type == "Edm.Int64" {
+                let v: i64 = try { std.num.parse_i64(p.text.trim())? } catch {
+                    std.Malformed { .. } => 0i64,
+                    std.Overflow {} => 0i64,
+                }
+                return FVal.Int(v)
+            }
+            if p.edm_type == "Edm.Double" {
+                let v: f64 = if p.text == "NaN" {
+                    0.0 / 0.0
+                } else if p.text == "Infinity" {
+                    1.0 / 0.0
+                } else if p.text == "-Infinity" {
+                    -1.0 / 0.0
+                } else {
+                    try { std.num.parse_f64(p.text.trim())? } catch {
+                        std.Malformed { .. } => 0.0,
+                    }
+                }
+                return FVal.Dbl(v)
+            }
+            if p.edm_type == "Edm.DateTime" {
+                return FVal.Date(p.text.clone())
+            }
+            if p.edm_type == "Edm.Guid" {
+                return FVal.Guid(p.text.clone())
+            }
+            if p.edm_type == "Edm.Binary" {
+                return FVal.Bin(binary_hex_from_base64(p.text))
+            }
+            return FVal.Str(p.text.clone())
+        }
+        i += 1
+    }
+    FVal.Null
+}
+
+fn val_eq(a: FVal, b: FVal) -> bool {
+    match (a, b) {
+        (.Null, .Null) => true,
+        (.Bool(x), .Bool(y)) => x == y,
+        (.Int(x), .Int(y)) => x == y,
+        (.Dbl(x), .Dbl(y)) => x == y,
+        (.Int(x), .Dbl(y)) => x.to_f64() == y,
+        (.Dbl(x), .Int(y)) => x == y.to_f64(),
+        (.Str(x), .Str(y)) => x == y,
+        (.Date(x), .Date(y)) => date_cmp(x, y) is .Equal,
+        (.Guid(x), .Guid(y)) => ascii_lower(x) == ascii_lower(y),
+        (.Bin(x), .Bin(y)) => bin_cmp(x, y) is .Equal,
+        _ => false,
+    }
+}
+
+fn date_cmp(a: str, b: str) -> std.Ordering {
+    let ta: Option<std.time.Timestamp> = try { .Some(std.time.parse_rfc3339(a.trim())?) } catch {
+        std.Malformed { .. } => .None,
+    }
+    let tb: Option<std.time.Timestamp> = try { .Some(std.time.parse_rfc3339(b.trim())?) } catch {
+        std.Malformed { .. } => .None,
+    }
+    match (ta, tb) {
+        (.Some(x), .Some(y)) => int_cmp(x.ns, y.ns),
+        _ => std.text.cmp(a, b),
+    }
+}
+
+fn int_cmp(a: i64, b: i64) -> std.Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+fn bytes_cmp(a: [u8], b: [u8]) -> std.Ordering {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    let i: u64 = 0
+    while i < n {
+        if a[i] < b[i] { return .Less }
+        if a[i] > b[i] { return .Greater }
+        i += 1
+    }
+    if a.len() < b.len() { .Less } else if a.len() > b.len() { .Greater } else { .Equal }
+}
+
+fn bin_cmp(a: str, b: str) -> std.Ordering {
+    std.text.cmp(ascii_lower(a), ascii_lower(b))
+}
+
+fn binary_hex_from_base64(text: str) -> str {
+    let decoded: Option<Vec<u8>> = try { .Some(std.enc.base64_decode_vec_with(text, .Standard, .Lenient)?) } catch {
+        std.Malformed { .. } => .None,
+    }
+    match decoded {
+        .Some(bytes) => std.enc.hex_str(bytes.view_of()),
+        .None => ascii_lower(text),
+    }
+}
+
+fn cmp_vals(a: FVal, b: FVal) -> Option<std.Ordering> {
+    match (a, b) {
+        (.Int(x), .Int(y)) => .Some(int_cmp(x, y)),
+        (.Dbl(x), .Dbl(y)) => if x < y { .Some(.Less) } else if x > y { .Some(.Greater) } else if x == y { .Some(.Equal) } else { .None },
+        (.Int(x), .Dbl(y)) => {
+            let xf = x.to_f64()
+            if xf < y { .Some(.Less) } else if xf > y { .Some(.Greater) } else if xf == y { .Some(.Equal) } else { .None }
+        },
+        (.Dbl(x), .Int(y)) => {
+            let yf = y.to_f64()
+            if x < yf { .Some(.Less) } else if x > yf { .Some(.Greater) } else if x == yf { .Some(.Equal) } else { .None }
+        },
+        (.Bool(x), .Bool(y)) => .Some(if x == y { .Equal } else if !x { .Less } else { .Greater }),
+        (.Str(x), .Str(y)) => .Some(std.text.cmp(x, y)),
+        (.Date(x), .Date(y)) => .Some(date_cmp(x, y)),
+        (.Guid(x), .Guid(y)) => .Some(std.text.cmp(ascii_lower(x), ascii_lower(y))),
+        (.Bin(x), .Bin(y)) => .Some(bin_cmp(x, y)),
+        _ => .None,
+    }
+}
+
+fn apply_order(op: str, ord: std.Ordering) -> bool {
+    if op == "eq" { ord is .Equal }
+    else if op == "ne" { !(ord is .Equal) }
+    else if op == "lt" { ord is .Less }
+    else if op == "le" { ord is .Less || ord is .Equal }
+    else if op == "gt" { ord is .Greater }
+    else if op == "ge" { ord is .Greater || ord is .Equal }
+    else { false }
+}
+
+fn compare_vals(op: str, a: FVal, b: FVal) -> bool {
+    let a_null = a is .Null
+    let b_null = b is .Null
+    if a_null || b_null {
+        if op == "eq" { return a_null && b_null }
+        if op == "ne" { return !(a_null && b_null) }
+        return false
+    }
+    match cmp_vals(a, b) {
+        .Some(ord) => apply_order(op, ord),
+        .None => op == "ne",
+    }
+}
+
+fn val_to_str(v: FVal) -> Option<str> {
+    match v {
+        .Str(s) => .Some(s.clone()),
+        .Date(s) => .Some(s.clone()),
+        .Guid(s) => .Some(s.clone()),
+        .Bin(s) => .Some(s.clone()),
+        _ => .None,
+    }
+}
+
+fn eval_call(name: str, vals: Vec<FVal>) -> FVal {
+    if name == "startswith" && vals.len() >= 2 {
+        let a = val_to_str(vals[0])
+        let b = val_to_str(vals[1])
+        match (a, b) {
+            (.Some(x), .Some(y)) => return FVal.Bool(x.starts_with(y)),
+            _ => return FVal.Bool(false),
+        }
+    }
+    if name == "endswith" && vals.len() >= 2 {
+        let a = val_to_str(vals[0])
+        let b = val_to_str(vals[1])
+        match (a, b) {
+            (.Some(x), .Some(y)) => return FVal.Bool(x.ends_with(y)),
+            _ => return FVal.Bool(false),
+        }
+    }
+    if name == "substringof" && vals.len() >= 2 {
+        let a = val_to_str(vals[0])
+        let b = val_to_str(vals[1])
+        match (a, b) {
+            (.Some(x), .Some(y)) => return FVal.Bool(y.contains(x)),
+            _ => return FVal.Bool(false),
+        }
+    }
+    if name == "contains" && vals.len() >= 2 {
+        let a = val_to_str(vals[0])
+        let b = val_to_str(vals[1])
+        match (a, b) {
+            (.Some(x), .Some(y)) => return FVal.Bool(x.contains(y)),
+            _ => return FVal.Bool(false),
+        }
+    }
+    if name == "length" && vals.len() >= 1 {
+        match val_to_str(vals[0]) {
+            .Some(x) => return FVal.Int(x.len().to_i64()),
+            .None => return FVal.Int(0),
+        }
+    }
+    if name == "tolower" && vals.len() >= 1 {
+        match val_to_str(vals[0]) {
+            .Some(x) => return FVal.Str(ascii_lower(x)),
+            .None => return FVal.Str(""),
+        }
+    }
+    if name == "toupper" && vals.len() >= 1 {
+        match val_to_str(vals[0]) {
+            .Some(x) => return FVal.Str(ascii_upper(x)),
+            .None => return FVal.Str(""),
+        }
+    }
+    if name == "trim" && vals.len() >= 1 {
+        match val_to_str(vals[0]) {
+            .Some(x) => return FVal.Str(x.trim().clone()),
+            .None => return FVal.Str(""),
+        }
+    }
+    if name == "concat" && vals.len() >= 2 {
+        let a = val_to_str(vals[0])
+        let b = val_to_str(vals[1])
+        match (a, b) {
+            (.Some(x), .Some(y)) => return FVal.Str("${x}${y}"),
+            _ => return FVal.Str(""),
+        }
+    }
+    FVal.Bool(false)
+}
+
+fn eval_node(f: Filter, idx: u64, e: Entity) -> FVal {
+    let node = f.nodes[idx]
+    match node {
+        .Null => FVal.Null,
+        .Bool(b) => FVal.Bool(b),
+        .Num { is_double: is_double, f: fv, i: iv } => if is_double { FVal.Dbl(fv) } else { FVal.Int(iv) },
+        .Str(s) => FVal.Str(s.clone()),
+        .Date(s) => FVal.Date(s.clone()),
+        .Guid(s) => FVal.Guid(s.clone()),
+        .Bin(s) => FVal.Bin(ascii_lower(s)),
+        .Prop(name) => prop_val(e, name),
+        .Or(a, b) => {
+            let lv = eval_node(f, a, e)
+            if lv is .Bool(l) && l {
+                return FVal.Bool(true)
+            }
+            let rv = eval_node(f, b, e)
+            if rv is .Bool(r) {
+                return FVal.Bool(r)
+            }
+            FVal.Bool(false)
+        },
+        .And(a, b) => {
+            let lv = eval_node(f, a, e)
+            let l_ok = match lv { .Bool(l) => l, _ => false }
+            if !l_ok {
+                return FVal.Bool(false)
+            }
+            let rv = eval_node(f, b, e)
+            match rv { .Bool(r) => FVal.Bool(r), _ => FVal.Bool(false) }
+        },
+        .Not(child) => {
+            let v = eval_node(f, child, e)
+            match v { .Bool(b) => FVal.Bool(!b), _ => FVal.Bool(true) }
+        },
+        .Cmp { op, left, right } => {
+            let lv = eval_node(f, left, e)
+            let rv = eval_node(f, right, e)
+            FVal.Bool(compare_vals(op, lv, rv))
+        },
+        .Call { name, args } => {
+            let vals = Vec.with_capacity(args.len())
+            for a in args {
+                vals.push(eval_node(f, a, e))
+            }
+            eval_call(name, vals)
+        },
+    }
+}
+
+pub fn Filter.matches(f: Filter, e: Entity) -> bool {
+    match eval_node(f, f.root, e) {
+        .Bool(b) => b,
+        _ => false,
+    }
+}
+
+pub fn filter_matches_table(f: Filter, name: str) -> bool {
+    let props = Vec.new()
+    props.push(Prop { name: "TableName", edm_type: "Edm.String", raw: "", text: name.clone() })
+    let e = Entity { partition_key: "", row_key: "", etag: "", timestamp: "", props: props }
+    f.matches(e)
+}

@@ -1,0 +1,510 @@
+namespace queues
+
+pub const DEFAULT_PORT: u64 = 10001
+pub const DEFAULT_HOST: str = "127.0.0.1"
+pub const LOOPBACK: u32 = 2130706433
+pub const LISTENER: u64 = 9223372036854775808
+
+pub struct Server {
+    store: Store,
+    conns: Map<i32, Conn>,
+}
+
+pub struct Conn {
+    inbox: std.bytes.Bytes,
+    outbox: std.bytes.Bytes,
+    responded: bool,
+}
+
+pub enum ParseState {
+    NeedMore
+    Bad { detail: str }
+    Ready { request: HttpRequest }
+}
+
+pub enum Step {
+    Moved { n: u64 }
+    Blocked
+    Ended
+    Failed
+}
+
+pub fn Conn.new() -> Conn {
+    Conn {
+        inbox: std.bytes.Bytes.with_capacity(8192),
+        outbox: std.bytes.Bytes.with_capacity(8192),
+        responded: false,
+    }
+}
+
+pub fn Server.new() -> Server {
+    Server { store: Store.new(), conns: Map.new() }
+}
+
+pub fn Step.of(err: std.sys.IoError) -> Step {
+    match err.kind {
+        .WouldBlock => .Blocked,
+        .Other(code) => if code == std.os.EINTR { .Blocked } else { .Failed },
+        _ => .Failed,
+    }
+}
+
+pub fn read_some(fd: i32, mut into: std.bytes.Bytes) -> Step needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let got: Step = try {
+        let n = std.sys.Net.recv_upto(f, mut into, 16384)?
+        if n == 0 { .Ended } else { .Moved(n) }
+    } catch { err => Step.of(err) }
+    let _ = std.os.into_raw(move f)
+    got
+}
+
+pub fn write_some(fd: i32, tx: std.bytes.Bytes, from: u64) -> Step needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let put: Step = try {
+        .Moved(std.sys.Net.send_from(f, tx, from)?)
+    } catch { err => Step.of(err) }
+    let _ = std.os.into_raw(move f)
+    put
+}
+
+pub fn close_fd(fd: i32) needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    std.sys.Net.close_quiet(move f)
+}
+
+pub fn watch_token(mut poll: std.sys.Poller, fd: i32, raw: u64, interest: std.sys.Interest) -> bool needs { std.sys.Poll } {
+    let token = std.sys.Token { raw: raw }
+    try {
+        std.sys.Poll.modify(mut poll, fd, token, interest)?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => {
+            try {
+                std.sys.Poll.register(mut poll, fd, token, interest)?
+                true
+            } catch {
+                std.sys.IoError { kind: _, path: _ } => false,
+            }
+        },
+    }
+}
+
+pub fn watch(mut poll: std.sys.Poller, fd: i32, interest: std.sys.Interest) -> bool needs { std.sys.Poll } {
+    watch_token(mut poll, fd, fd.to_u64() + 1, interest)
+}
+
+pub fn find_header_end(data: [u8]) -> Option<u64> {
+    if data.len() < 4 {
+        return .None
+    }
+    let i: u64 = 0
+    while i + 3 < data.len() {
+        if data[i] == 13 && data[i + 1] == 10 && data[i + 2] == 13 && data[i + 3] == 10 {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn hex_value(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { return .Some(c - '0') }
+    if c >= 'a' && c <= 'f' { return .Some(c - 'a' + 10) }
+    if c >= 'A' && c <= 'F' { return .Some(c - 'A' + 10) }
+    .None
+}
+
+pub fn query_decode(s: str) -> str fails { std.Malformed } {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '%' && i + 2 < s.len() {
+            match (hex_value(s.byte(i + 1)), hex_value(s.byte(i + 2))) {
+                (.Some(a), .Some(b)) => {
+                    out.push_byte(a * 16 + b)
+                    i += 3
+                    continue
+                },
+                _ => {},
+            }
+        }
+        if c == '+' {
+            out.push_byte(' ')
+        } else {
+            out.push_byte(c)
+        }
+        i += 1
+    }
+    out.to_str()?
+}
+
+pub fn parse_query(raw: str) -> Vec<QueryPair> fails { std.Malformed } {
+    let out = Vec.new()
+    if raw.len() == 0 {
+        return out
+    }
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= raw.len() {
+        if i == raw.len() || raw.byte(i) == '&' {
+            if i > start {
+                let part = raw[start..i]
+                let eq = try { part.find("=")? } catch { std.NotFound {} => std.u64.MAX }
+                let name_raw = if eq == std.u64.MAX { part } else { part[0..eq] }
+                let value_raw = if eq == std.u64.MAX { "" } else { part[eq + 1..part.len()] }
+                let name = query_decode(name_raw)?
+                let value = query_decode(value_raw)?
+                out.push(QueryPair { name: name, value: value })
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    out
+}
+
+pub fn parse_request(data: [u8]) -> ParseState {
+    let header_end = match find_header_end(data) {
+        .Some(value) => value,
+        .None => return .NeedMore,
+    }
+    let header_bytes = data[0..header_end]
+    let header_text: str = try {
+        std.text.from_utf8_slice(header_bytes)?
+    } catch {
+        std.Malformed { .. } => return .Bad { detail: "The HTTP request headers are not valid UTF-8." },
+    }
+    let lines = header_text.split("\r\n")
+    if lines.len() == 0 {
+        return .Bad { detail: "The HTTP request line is missing." }
+    }
+    let request_parts = lines[0].split(" ")
+    if request_parts.len() != 3 {
+        return .Bad { detail: "The HTTP request line is malformed." }
+    }
+    let method = request_parts[0].clone()
+    let target = request_parts[1].clone()
+    let headers = Vec.new()
+    let content_length: u64 = 0
+    for i in 1..lines.len() {
+        let line = lines[i]
+        if line.len() == 0 {
+            continue
+        }
+        let colon = try { line.find(":")? } catch {
+            std.NotFound {} => return .Bad { detail: "An HTTP header is missing ':'." },
+        }
+        let name = line[0..colon].trim().clone()
+        let value = line[colon + 1..line.len()].trim().clone()
+        if std.text.eq_ignore_ascii_case(name, "content-length") {
+            let parsed = try { std.num.parse_u64(value)? } catch {
+                std.Malformed { .. } => return .Bad { detail: "The Content-Length header is invalid." },
+                std.Overflow {} => return .Bad { detail: "The Content-Length header is too large." },
+            }
+            content_length = parsed
+        }
+        headers.push(Header { name: name, value: value })
+    }
+    if content_length > 8_388_608 {
+        return .Bad { detail: "The request body is too large." }
+    }
+    let total = header_end + 4 + content_length
+    if data.len() < total {
+        return .NeedMore
+    }
+    let body_bytes = data[header_end + 4..total]
+    let body: str = try {
+        std.text.from_utf8_slice(body_bytes)?
+    } catch {
+        std.Malformed { .. } => return .Bad { detail: "The HTTP request body is not valid UTF-8." },
+    }
+    let question = try { target.find("?")? } catch { std.NotFound {} => std.u64.MAX }
+    let raw_path = if question == std.u64.MAX { target.clone() } else { target[0..question].clone() }
+    let raw_query = if question == std.u64.MAX { "" } else { target[question + 1..target.len()].clone() }
+    let query: Vec<QueryPair> = try { parse_query(raw_query)? } catch {
+        std.Malformed { .. } => return .Bad { detail: "The query string is not valid UTF-8." },
+    }
+    .Ready { request: HttpRequest { method: method, path: raw_path, query: query, headers: headers, body: body } }
+}
+
+pub fn flush(mut poll: std.sys.Poller, fd: i32, mut c: Conn) -> bool needs { std.sys.Poll, std.sys.Net } {
+    let sent: Step = loop (at: u64 = 0) {
+        if at == c.outbox.len() {
+            break .Moved(at)
+        }
+        match write_some(fd, c.outbox, at) {
+            .Moved(n) => continue(at + n),
+            .Blocked => break .Moved(at),
+            _ => break .Failed,
+        }
+    }
+    match sent {
+        .Moved(n) => {
+            c.outbox.consume(n)
+            if c.outbox.len() == 0 {
+                return !c.responded
+            }
+            watch(mut poll, fd, std.sys.Interest.of(.Writable))
+        },
+        _ => false,
+    }
+}
+
+pub fn hang_up(mut s: Server, mut poll: std.sys.Poller, fd: i32) needs { std.sys.Poll, std.sys.Net } {
+    let _ = s.conns.remove(fd)
+    std.sys.Poll.deregister(mut poll, fd) ?? ()
+    close_fd(fd)
+}
+
+pub fn accept_all(mut s: Server, mut poll: std.sys.Poller, listener: i32) needs { std.sys.Poll, std.sys.Net } {
+    loop {
+        let l = std.os.from_raw(listener)
+        let next: Option<std.os.Fd> = try {
+            .Some(std.sys.Net.accept_nonblocking(l)?)
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => .None,
+        }
+        let _ = std.os.into_raw(move l)
+        match next {
+            .None => break,
+            .Some(client) => {
+                let fd = std.os.into_raw(move client)
+                if watch(mut poll, fd, std.sys.Interest.of(.Readable)) {
+                    s.conns.insert(fd, Conn.new())
+                } else {
+                    close_fd(fd)
+                }
+                continue
+            },
+        }
+    }
+}
+
+pub fn process_inbox(mut srv: Server, mut c: Conn, now_ms: i64) {
+    if c.responded {
+        return
+    }
+    match parse_request(c.inbox.view_of()) {
+        .NeedMore => {},
+        .Bad { detail: detail } => {
+            let resp = render_error(api_error(400, "InvalidInput", detail))
+            let bytes = render_http_response(resp, false, now_ms, srv.store.seq)
+            c.outbox.push_bytes(bytes.view_of())
+            c.responded = true
+        },
+        .Ready { request: req } => {
+            let bytes = handle(mut srv.store, req, now_ms)
+            c.outbox.push_bytes(bytes.view_of())
+            c.responded = true
+        },
+    }
+}
+
+pub fn on_client(mut s: Server, mut poll: std.sys.Poller, fd: i32, writable: bool, dead: bool) needs { std.sys.Poll, std.sys.Net, std.sys.Clock } {
+    if !s.conns.contains(fd) {
+        return
+    }
+    if dead {
+        hang_up(mut s, mut poll, fd)
+        return
+    }
+    let held = s.conns.remove(fd)
+    let .Some(c) = held else { return }
+    let open = if writable {
+        flush(mut poll, fd, mut c)
+    } else {
+        match read_some(fd, mut c.inbox) {
+            .Moved(_) => {
+                let now_ms = std.time.wall_ns() / 1_000_000i64
+                process_inbox(mut s, mut c, now_ms)
+                if c.responded {
+                    flush(mut poll, fd, mut c)
+                } else {
+                    watch(mut poll, fd, std.sys.Interest.of(.Readable))
+                }
+            },
+            .Blocked => watch(mut poll, fd, std.sys.Interest.of(.Readable)),
+            _ => false,
+        }
+    }
+    if open {
+        s.conns.insert(fd, move c)
+    } else {
+        std.sys.Poll.deregister(mut poll, fd) ?? ()
+        close_fd(fd)
+    }
+}
+
+pub fn run(listener: i32, mut poll: std.sys.Poller, mut s: Server) -> std.sys.IoError needs { std.sys.Poll, std.sys.Net, std.sys.Clock } {
+    let watched = watch_token(mut poll, listener, LISTENER, std.sys.Interest.of(.Readable))
+    if !watched {
+        return std.sys.io(std.sys.IoKind.Invalid, "listener")
+    }
+    let ready = Vec.with_capacity(std.sys.POLL_BATCH)
+    loop {
+        let failed: Option<std.sys.IoError> = try {
+            let _ = std.sys.Poll.wait(mut poll, mut ready, .None)?
+            for i in 0..ready.len() {
+                let ev = ready[i]
+                if ev.token.raw == LISTENER {
+                    accept_all(mut s, mut poll, listener)
+                } else {
+                    on_client(mut s, mut poll, (ev.token.raw - 1).to_i32(), ev.writable, ev.hangup || ev.error)
+                }
+            }
+            .None
+        } catch {
+            err => .Some(err),
+        }
+        match failed {
+            .Some(value) => break value,
+            .None => continue,
+        }
+    }
+}
+
+pub fn serve(host_bits: u32, port: u16) needs { std.sys.Poll, std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(host_bits), port)
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, backlog: 256 })?
+    let blocked: Option<std.sys.IoError> = try {
+        std.sys.Net.set_nonblocking(listener, true)?
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    let raw = std.os.into_raw(move listener)
+    if blocked is .Some(value) {
+        close_fd(raw)
+        fail value
+    }
+    let poll: Option<std.sys.Poller> = try {
+        .Some(std.sys.Poll.open()?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => .None,
+    }
+    match poll {
+        .None => {
+            close_fd(raw)
+            fail std.sys.io(std.sys.IoKind.Invalid, "poll")
+        },
+        .Some(queue) => {
+            let q = queue
+            let state = Server.new()
+            let stopped = run(raw, mut q, mut state)
+            std.sys.Poll.close(mut q) ?? ()
+            close_fd(raw)
+            fail stopped
+        },
+    }
+}
+
+pub fn env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(value) => if value.len() > 0 { value } else { fallback.clone() },
+        .None => fallback.clone(),
+    }
+}
+
+pub fn parse_port(text: str) -> u64 {
+    let n = try { std.num.parse_u64(text.trim())? } catch {
+        std.Malformed { .. } => 0,
+        std.Overflow {} => 0,
+    }
+    if n == 0 || n > 65535 { 0 } else { n }
+}
+
+pub fn configured_port(args: Vec<str>) -> u64 needs { std.sys.Env } {
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if (a == "--port" || a == "-p") && i + 1 < args.len() {
+            let port = parse_port(args[i + 1])
+            if port == 0 { return 0 }
+            return port
+        }
+        i += 1
+    }
+    let env_port = std.sys.Env.var("QUEUES_PORT")
+    match env_port {
+        .Some(value) => {
+            let port = parse_port(value)
+            if port == 0 { return 0 }
+            port
+        },
+        .None => {
+            let fallback = env_or("PORT", "10001")
+            let port = parse_port(fallback)
+            if port == 0 { return 0 }
+            port
+        },
+    }
+}
+
+pub fn configured_host(args: Vec<str>) -> str needs { std.sys.Env } {
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--host" && i + 1 < args.len() {
+            return args[i + 1].clone()
+        }
+        i += 1
+    }
+    env_or("QUEUES_HOST", DEFAULT_HOST)
+}
+
+pub fn parse_host(text: str) -> Option<u32> {
+    if text == "localhost" {
+        return .Some(LOOPBACK)
+    }
+    let ip = try { std.sys.Ipv4Addr.parse(text.trim())? } catch {
+        std.Malformed { .. } => return .None,
+    }
+    .Some(std.sys.Ipv4Addr.bits(ip))
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Net, std.sys.Clock } {
+    let args = std.os.args()
+    for i in 0..args.len() {
+        let a = args[i]
+        if a == "--help" || a == "-h" {
+            std.sys.Stdio.write_out("queues emulator (in-memory Azure Queue Storage server)\n\nusage: queues [--host ADDR] [--port PORT]\n\nenv: QUEUES_HOST (default 127.0.0.1), QUEUES_PORT (default 10001)\n") ?? ()
+            return 0
+        }
+        if a == "--version" {
+            std.sys.Stdio.write_out("queues 0.1.0\n") ?? ()
+            return 0
+        }
+    }
+    let port = configured_port(args)
+    if port == 0 {
+        std.sys.Stdio.eprintln("queues: port must be 1 to 65535")
+        return 2
+    }
+    let host_text = configured_host(args)
+    let host = match parse_host(host_text) {
+        .Some(value) => value,
+        .None => {
+            std.sys.Stdio.eprintln("queues: invalid host IPv4 address '${host_text}'")
+            return 2
+        },
+    }
+    let bind_error: Option<std.sys.IoError> = try {
+        let _ = serve(host, port.to_u16())?
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    match bind_error {
+        .Some(err) => {
+            std.sys.Stdio.eprintln("queues: $err")
+            return 1
+        },
+        .None => {
+            std.sys.Stdio.eprintln("queues: stopped")
+            return 1
+        },
+    }
+}
+

@@ -1,0 +1,508 @@
+namespace tables
+
+/// One custom entity property, keeping its JSON literal and a decoded comparison form.
+pub struct Prop {
+    name: str,
+    edm_type: str,
+    raw: str,
+    text: str,
+}
+
+/// A stored table entity. Keys, timestamp and ETag are service managed.
+pub struct Entity {
+    partition_key: str,
+    row_key: str,
+    etag: str,
+    timestamp: str,
+    props: Vec<Prop>,
+}
+
+/// One table inside an account.
+pub struct Table {
+    account: str,
+    name: str,
+    entities: Vec<Entity>,
+}
+
+/// All in-memory state. Tables are keyed by account + table so accounts are isolated.
+pub struct Store {
+    tables: Map<str, Table>,
+    seq: u64,
+    last_ns: i64,
+}
+
+/// An Azure Tables REST error.
+pub struct ApiError {
+    status: u16,
+    code: str,
+    message: str,
+}
+
+pub fn api_error(status: u16, code: str, message: str) -> ApiError {
+    ApiError { status: status, code: code.clone(), message: message.clone() }
+}
+
+pub fn bad_request(code: str, message: str) -> ApiError {
+    api_error(400, code, message)
+}
+
+pub fn invalid_input(message: str) -> ApiError {
+    bad_request("InvalidInput", message)
+}
+
+pub fn err_bad_json() -> ApiError {
+    bad_request("JsonFormatNotSupported", "The request body is not valid JSON.")
+}
+
+pub fn err_properties_need_value() -> ApiError {
+    bad_request("PropertiesNeedValue", "The values are not specified for all properties in the entity.")
+}
+
+pub fn err_duplicate_property() -> ApiError {
+    bad_request("DuplicatePropertiesSpecified", "A property cannot be specified more than once.")
+}
+
+pub fn err_invalid_value_type(message: str) -> ApiError {
+    bad_request("InvalidValueType", message)
+}
+
+pub fn err_table_not_found() -> ApiError {
+    api_error(404, "TableNotFound", "The table specified does not exist.")
+}
+
+pub fn err_entity_not_found() -> ApiError {
+    api_error(404, "ResourceNotFound", "The specified resource does not exist.")
+}
+
+pub fn err_table_exists() -> ApiError {
+    api_error(409, "TableAlreadyExists", "The table specified already exists.")
+}
+
+pub fn err_entity_exists() -> ApiError {
+    api_error(409, "EntityAlreadyExists", "The specified entity already exists.")
+}
+
+pub fn err_condition_failed() -> ApiError {
+    api_error(412, "UpdateConditionNotSatisfied", "The update condition specified in the request was not satisfied.")
+}
+
+pub fn err_missing_header(name: str) -> ApiError {
+    api_error(400, "MissingRequiredHeader", "An HTTP header that's mandatory for this request is not specified: ${name}.")
+}
+
+pub fn err_entity_too_large() -> ApiError {
+    api_error(400, "EntityTooLarge", "The entity is larger than the maximum allowed size of 1 MiB.")
+}
+
+pub fn err_property_value_too_large(name: str) -> ApiError {
+    api_error(400, "PropertyValueTooLarge", "The value of the property '${name}' is larger than the maximum allowed size.")
+}
+
+pub fn err_property_name_too_long(name: str) -> ApiError {
+    api_error(400, "PropertyNameTooLong", "The property name '${name}' is longer than the maximum allowed length.")
+}
+
+pub fn err_too_many_properties() -> ApiError {
+    api_error(400, "TooManyProperties", "The entity contains more than the maximum allowed number of properties.")
+}
+
+pub fn err_method_not_allowed() -> ApiError {
+    api_error(405, "MethodNotAllowed", "The HTTP method is not allowed for this resource.")
+}
+
+pub fn err_not_implemented(message: str) -> ApiError {
+    api_error(501, "NotImplemented", message)
+}
+
+pub fn err_route_not_found() -> ApiError {
+    api_error(404, "ResourceNotFound", "The specified resource does not exist.")
+}
+
+pub fn copy_prop(p: Prop) -> Prop {
+    Prop { name: p.name.clone(), edm_type: p.edm_type.clone(), raw: p.raw.clone(), text: p.text.clone() }
+}
+
+pub fn copy_props(props: Vec<Prop>) -> Vec<Prop> {
+    let out = Vec.with_capacity(props.len())
+    for p in props {
+        out.push(copy_prop(p))
+    }
+    out
+}
+
+pub fn clone_entity(e: Entity) -> Entity {
+    Entity {
+        partition_key: e.partition_key.clone(),
+        row_key: e.row_key.clone(),
+        etag: e.etag.clone(),
+        timestamp: e.timestamp.clone(),
+        props: copy_props(e.props),
+    }
+}
+
+pub fn clone_entities(xs: Vec<Entity>) -> Vec<Entity> {
+    let out = Vec.with_capacity(xs.len())
+    for e in xs {
+        out.push(clone_entity(e))
+    }
+    out
+}
+
+pub fn clone_table(t: Table) -> Table {
+    Table { account: t.account.clone(), name: t.name.clone(), entities: clone_entities(t.entities) }
+}
+
+pub fn table_map_key(account: str, name: str) -> str {
+    "${account.len()}:${account}/${name}"
+}
+
+pub fn entity_map_key(pk: str, rk: str) -> str {
+    "${pk.len()}:${pk}${rk}"
+}
+
+pub fn Store.new() -> Store {
+    Store { tables: Map.new(), seq: 0, last_ns: 0 }
+}
+
+pub fn pad_digits(mut out: std.bytes.Bytes, value: u64, width: u64) {
+    let digits: u64 = 1
+    let t = value
+    while t >= 10 {
+        digits += 1
+        t /= 10
+    }
+    let zeros = width - digits
+    let i: u64 = 0
+    while i < zeros {
+        out.push_byte('0')
+        i += 1
+    }
+    out.push_u64(value)
+}
+
+/// Formats nanoseconds as an Azure-style UTC timestamp with 7 fractional digits.
+pub fn format_iso7(ns: i64) -> str {
+    let ts = std.time.Timestamp { ns: ns }
+    let dt = std.time.utc(ts)
+    let out = std.bytes.Bytes.with_capacity(40)
+    pad_digits(mut out, dt.date.year.to_u64(), 4)
+    out.push_byte('-')
+    pad_digits(mut out, dt.date.month.to_u64(), 2)
+    out.push_byte('-')
+    pad_digits(mut out, dt.date.day.to_u64(), 2)
+    out.push_byte('T')
+    pad_digits(mut out, dt.time.hour.to_u64(), 2)
+    out.push_byte(':')
+    pad_digits(mut out, dt.time.minute.to_u64(), 2)
+    out.push_byte(':')
+    pad_digits(mut out, dt.time.second.to_u64(), 2)
+    out.push_byte('.')
+    let sub: i64 = ns % 1000000000
+    if sub < 0 {
+        sub += 1000000000
+    }
+    let frac: u64 = sub.to_u64() / 100
+    pad_digits(mut out, frac, 7)
+    out.push_byte('Z')
+    out.to_str() ?? ""
+}
+
+/// Generates a unique, monotonically increasing timestamp + weak ETag.
+pub fn Store.next_stamp(mut s: Store, now_ns: i64) -> (str, str) {
+    let truncated = (now_ns / 100) * 100
+    let effective = if truncated > s.last_ns { truncated } else { s.last_ns + 100 }
+    s.last_ns = effective
+    let ts = format_iso7(effective)
+    let etag = "W/\"datetime'${ts}'\""
+    (ts, etag)
+}
+
+pub fn Store.next_token(mut s: Store) -> u64 {
+    s.seq += 1
+    s.seq
+}
+
+pub fn Store.has_table(s: Store, account: str, name: str) -> bool {
+    s.tables.contains(table_map_key(account, name))
+}
+
+pub fn Store.create_table(mut s: Store, account: str, name: str) fails { ApiError } {
+    let key = table_map_key(account, name)
+    if s.tables.contains(key) {
+        fail err_table_exists()
+    }
+    s.tables.insert(key, Table { account: account.clone(), name: name.clone(), entities: Vec.new() })
+}
+
+pub fn Store.delete_table(mut s: Store, account: str, name: str) fails { ApiError } {
+    let key = table_map_key(account, name)
+    match s.tables.remove(key) {
+        .Some(_) => {},
+        .None => fail err_table_not_found(),
+    }
+}
+
+pub fn Store.find_entity(s: Store, account: str, name: str, pk: str, rk: str) -> Option<Entity> fails { ApiError } {
+    let key = table_map_key(account, name)
+    let table_opt = s.tables.get_view(key)
+    match table_opt {
+        .None => fail err_table_not_found(),
+        .Some(t) => {
+            let i: u64 = 0
+            while i < t.entities.len() {
+                let e = t.entities[i]
+                if e.partition_key == pk && e.row_key == rk {
+                    return .Some(clone_entity(e))
+                }
+                i += 1
+            }
+            .None
+        },
+    }
+}
+
+pub fn Store.table_snapshot(s: Store, account: str, name: str) -> Option<Table> {
+    let key = table_map_key(account, name)
+    match s.tables.get_view(key) {
+        .Some(t) => .Some(clone_table(t)),
+        .None => .None,
+    }
+}
+
+pub fn Store.restore_table(mut s: Store, account: str, name: str, snapshot: Option<Table>) {
+    let key = table_map_key(account, name)
+    let _ = s.tables.remove(key)
+    match snapshot {
+        .Some(t) => s.tables.insert(key, clone_table(t)),
+        .None => {},
+    }
+}
+
+pub fn Store.insert_entity_new(mut s: Store, account: str, name: str, pk: str, rk: str, props: Vec<Prop>, now_ns: i64) -> Entity fails { ApiError } {
+    if !s.has_table(account, name) {
+        fail err_table_not_found()
+    }
+    match s.find_entity(account, name, pk, rk)? {
+        .Some(_) => fail err_entity_exists(),
+        .None => {},
+    }
+    let (ts, etag) = s.next_stamp(now_ns)
+    let e = Entity {
+        partition_key: pk.clone(),
+        row_key: rk.clone(),
+        etag: etag,
+        timestamp: ts,
+        props: copy_props(props),
+    }
+    let key = table_map_key(account, name)
+    let t = match s.tables.remove(key) {
+        .Some(v) => v,
+        .None => fail err_table_not_found(),
+    }
+    t.entities.push(clone_entity(e))
+    s.tables.insert(table_map_key(account, name), t)
+    e
+}
+
+pub fn merge_props(old_props: Vec<Prop>, incoming: Vec<Prop>) -> Vec<Prop> {
+    let out = copy_props(old_props)
+    for p in incoming {
+        let found: i64 = -1
+        let i: u64 = 0
+        while i < out.len() {
+            if out[i].name == p.name {
+                found = i.to_i64()
+                i = out.len()
+            } else {
+                i += 1
+            }
+        }
+        if found >= 0 {
+            let idx = found.to_u64()
+            out[idx] = copy_prop(p)
+        } else {
+            out.push(copy_prop(p))
+        }
+    }
+    out
+}
+
+fn strip_weak(s: str) -> str {
+    let t = s.trim()
+    if t.starts_with("W/") { t[2..t.len()].clone() } else { t.clone() }
+}
+
+pub fn etag_header_equal(header: str, etag: str) -> bool {
+    let a = strip_quote(strip_weak(header))
+    let b = strip_quote(strip_weak(etag))
+    a == b
+}
+
+pub fn strip_quote(s: str) -> str {
+    let t = s.trim()
+    if t.len() >= 2 && t.starts_with("\"") && t.ends_with("\"") {
+        return t[1..t.len() - 1].clone()
+    }
+    if t.len() >= 2 && t.starts_with("'") && t.ends_with("'") {
+        return t[1..t.len() - 1].clone()
+    }
+    t.clone()
+}
+
+pub fn header_matches(header: str, etag: str) -> bool {
+    let t = header.trim()
+    if t == "*" {
+        return true
+    }
+    if t.contains(",") {
+        for part in t.split(",") {
+            let p = part.trim()
+            if p == "*" || etag_header_equal(p, etag) {
+                return true
+            }
+        }
+        return false
+    }
+    etag_header_equal(t, etag)
+}
+
+/// Applies conditional headers for an existing entity.
+pub fn check_conditions(exists: bool, etag: str, if_match: str, if_none_match: str) -> bool fails { ApiError } {
+    if if_match.len() > 0 {
+        if !exists {
+            fail err_entity_not_found()
+        }
+        if !header_matches(if_match, etag) {
+            fail err_condition_failed()
+        }
+    }
+    if if_none_match.len() > 0 {
+        let matched = if if_none_match.trim() == "*" {
+            exists
+        } else if exists {
+            header_matches(if_none_match, etag)
+        } else {
+            false
+        }
+        if matched {
+            fail err_condition_failed()
+        }
+    }
+    true
+}
+
+/// Replaces or merges an entity, or upserts when no If-Match header is present.
+pub fn Store.put_entity(mut s: Store, account: str, name: str, pk: str, rk: str, incoming: Vec<Prop>, replace: bool, if_match: str, if_none_match: str, now_ns: i64) -> Entity fails { ApiError } {
+    if !s.has_table(account, name) {
+        fail err_table_not_found()
+    }
+    let existing_opt = s.find_entity(account, name, pk, rk)?
+    let has_if_match = if_match.len() > 0
+    match existing_opt {
+        .None => {
+            if has_if_match {
+                fail err_entity_not_found()
+            }
+            let (ts, etag) = s.next_stamp(now_ns)
+            let e = Entity {
+                partition_key: pk.clone(),
+                row_key: rk.clone(),
+                etag: etag,
+                timestamp: ts,
+                props: copy_props(incoming),
+            }
+            let key = table_map_key(account, name)
+            let t = match s.tables.remove(key) {
+                .Some(v) => v,
+                .None => fail err_table_not_found(),
+            }
+            t.entities.push(clone_entity(e))
+            s.tables.insert(table_map_key(account, name), t)
+            e
+        },
+        .Some(old) => {
+            let _ = check_conditions(true, old.etag, if_match, if_none_match)?
+            let new_props = if replace {
+                copy_props(incoming)
+            } else {
+                merge_props(old.props, incoming)
+            }
+            let (ts, etag) = s.next_stamp(now_ns)
+            let updated = Entity {
+                partition_key: old.partition_key.clone(),
+                row_key: old.row_key.clone(),
+                etag: etag,
+                timestamp: ts,
+                props: new_props,
+            }
+            let key = table_map_key(account, name)
+            let t = match s.tables.remove(key) {
+                .Some(v) => v,
+                .None => fail err_table_not_found(),
+            }
+            let i: u64 = 0
+            while i < t.entities.len() {
+                let e = t.entities[i]
+                if e.partition_key == pk && e.row_key == rk {
+                    t.entities[i] = clone_entity(updated)
+                    i = t.entities.len()
+                } else {
+                    i += 1
+                }
+            }
+            s.tables.insert(table_map_key(account, name), t)
+            updated
+        },
+    }
+}
+
+pub fn Store.delete_entity_checked(mut s: Store, account: str, name: str, pk: str, rk: str, if_match: str, if_none_match: str) fails { ApiError } {
+    let existing_opt = s.find_entity(account, name, pk, rk)?
+    let existing = match existing_opt {
+        .Some(e) => e,
+        .None => fail err_entity_not_found(),
+    }
+    let _ = check_conditions(true, existing.etag, if_match, if_none_match)?
+    let key = table_map_key(account, name)
+    let t = match s.tables.remove(key) {
+        .Some(v) => v,
+        .None => fail err_table_not_found(),
+    }
+    let i: u64 = 0
+    let removed = false
+    let kept = Vec.with_capacity(t.entities.len())
+    while i < t.entities.len() {
+        let e = t.entities[i]
+        if !removed && e.partition_key == pk && e.row_key == rk {
+            removed = true
+        } else {
+            kept.push(clone_entity(e))
+        }
+        i += 1
+    }
+    t.entities = kept
+    s.tables.insert(table_map_key(account, name), t)
+}
+
+pub fn entity_cmp(a: Entity, b: Entity) -> std.Ordering {
+    let c = std.text.cmp(a.partition_key, b.partition_key)
+    if !(c is .Equal) {
+        return c
+    }
+    std.text.cmp(a.row_key, b.row_key)
+}
+
+pub fn sort_entities(mut xs: Vec<Entity>) {
+    xs.sort_by { a, b => entity_cmp(a, b) }
+}
+
+pub fn entity_before(e: Entity, token_pk: str, token_rk: str) -> bool {
+    let c = std.text.cmp(e.partition_key, token_pk)
+    if c is .Less {
+        return true
+    }
+    if c is .Greater {
+        return false
+    }
+    std.text.cmp(e.row_key, token_rk) is .Less
+}

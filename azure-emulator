@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+set -eu
+cd "$(dirname "$0")"
+mkdir -p build
+blood build emulator.main -o build/azure-emulator
+bash packaging/cert.sh keyvault/.runtime
+export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+${LD_LIBRARY_PATH}:}/usr/lib"
+exec ./build/azure-emulator "$@"

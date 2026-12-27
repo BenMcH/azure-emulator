@@ -1,0 +1,1164 @@
+namespace cosmos
+
+pub struct ApiError {
+    status: u16,
+    code: str,
+    message: str,
+}
+
+pub fn api_error(status: u16, code: str, message: str) -> ApiError {
+    ApiError { status: status, code: code.clone(), message: message.clone() }
+}
+
+pub fn bad_request(code: str, message: str) -> ApiError {
+    api_error(400, code, message)
+}
+
+pub fn err_not_found(message: str) -> ApiError {
+    api_error(404, "NotFound", message)
+}
+
+pub fn err_conflict(message: str) -> ApiError {
+    api_error(409, "Conflict", message)
+}
+
+pub fn err_precondition(message: str) -> ApiError {
+    api_error(412, "PreconditionFailed", message)
+}
+
+pub fn err_method_not_allowed() -> ApiError {
+    api_error(405, "MethodNotAllowed", "The HTTP method is not allowed for this resource.")
+}
+
+pub fn err_route_not_found() -> ApiError {
+    api_error(404, "NotFound", "The specified resource does not exist.")
+}
+
+pub fn err_bad_json() -> ApiError {
+    bad_request("BadRequest", "The request body is not valid JSON.")
+}
+
+pub fn err_body_object() -> ApiError {
+    bad_request("BadRequest", "The request body must be a JSON object.")
+}
+
+pub fn err_invalid_id() -> ApiError {
+    bad_request("BadRequest", "The resource id is invalid.")
+}
+
+pub struct Item {
+    id: str,
+    pk_key: str,
+    doc: JVal,
+    etag: str,
+    ts: i64,
+    expires_ns: i64,
+}
+
+pub struct Container {
+    id: str,
+    rid: str,
+    self_path: str,
+    etag: str,
+    ts: i64,
+    props: JVal,
+    pk_paths: Vec<str>,
+    default_ttl: i64,
+    items: Vec<Item>,
+}
+
+pub struct Database {
+    id: str,
+    rid: str,
+    self_path: str,
+    etag: str,
+    ts: i64,
+    props: JVal,
+    containers: Vec<Container>,
+}
+
+pub struct Store {
+    databases: Vec<Database>,
+    seq: u64,
+    etag_seq: u64,
+}
+
+pub struct ItemView {
+    doc: JVal,
+    etag: str,
+    created: bool,
+}
+
+pub fn Store.new() -> Store {
+    Store { databases: Vec.new(), seq: 0u64, etag_seq: 0u64 }
+}
+
+fn next_seq(mut s: Store) -> u64 {
+    s.seq += 1u64
+    s.seq
+}
+
+fn make_etag(mut s: Store) -> str {
+    s.etag_seq += 1u64
+    let b = std.bytes.Bytes.with_capacity(20)
+    b.push_byte('"')
+    b.push_hex(s.etag_seq, 16u64, .Lower)
+    b.push_byte('"')
+    b.to_str() ?? "\"0\""
+}
+
+fn make_rid(prefix: str, seq: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(18)
+    b.push_str(prefix)
+    b.push_hex(seq, 10u64, .Lower)
+    b.to_str() ?? prefix
+}
+
+pub fn valid_id(id: str) -> bool {
+    if id.len() == 0 || id.len() > 255 {
+        return false
+    }
+    let i: u64 = 0
+    while i < id.len() {
+        let c = id.byte(i)
+        if c == '/' || c == '\\' || c == '#' || c == '?' || c == '\n' || c == '\r' || c == '\t' {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+pub fn parse_body_object(body: str) -> JVal fails { ApiError } {
+    let doc: std.json.Doc = try { std.json.Doc.parse(body)? } catch {
+        _ => fail err_bad_json(),
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        fail err_body_object()
+    }
+    let v = jval_from_node(root)
+    if !jv_is_object(jv_clone(v)) {
+        fail err_body_object()
+    }
+    v
+}
+
+pub fn body_id(v: JVal) -> Option<str> {
+    jv_get_str(v, "id")
+}
+
+fn default_indexing_policy() -> JVal {
+    parse_jval("{\"indexingMode\":\"consistent\",\"automatic\":true,\"includedPaths\":[{\"path\":\"/*\"}],\"excludedPaths\":[]}") ?? JVal.Obj(Vec.new())
+}
+
+fn default_conflict_policy() -> JVal {
+    parse_jval("{\"mode\":\"LastWriterWins\",\"conflictResolutionPath\":\"/_ts\",\"conflictResolutionProcedure\":\"\"}") ?? JVal.Obj(Vec.new())
+}
+
+fn default_geospatial_config() -> JVal {
+    parse_jval("{\"type\":\"Geography\"}") ?? JVal.Obj(Vec.new())
+}
+
+fn database_output(db: Database) -> JVal {
+    let fields = match jv_clone(db.props) {
+        .Obj(fs) => jv_obj_without_system(fs),
+        _ => Vec.new(),
+    }
+    let v = JVal.Obj(fields)
+    let v = jv_obj_set(v, "_rid", JVal.Str(db.rid.clone()))
+    let v = jv_obj_set(v, "_self", JVal.Str(db.self_path.clone()))
+    let v = jv_obj_set(v, "_etag", JVal.Str(db.etag.clone()))
+    let v = jv_obj_set(v, "_ts", JVal.Num(std.text.show(db.ts)))
+    let v = jv_obj_set(v, "_colls", JVal.Str("colls/".clone()))
+    let v = jv_obj_set(v, "_users", JVal.Str("users/".clone()))
+    let v = jv_obj_set(v, "_permissions", JVal.Str("permissions/".clone()))
+    v
+}
+
+fn container_output(c: Container) -> JVal {
+    let fields = match jv_clone(c.props) {
+        .Obj(fs) => jv_obj_without_system(fs),
+        _ => Vec.new(),
+    }
+    let v = JVal.Obj(fields)
+    let v = jv_obj_set(v, "_rid", JVal.Str(c.rid.clone()))
+    let v = jv_obj_set(v, "_self", JVal.Str(c.self_path.clone()))
+    let v = jv_obj_set(v, "_etag", JVal.Str(c.etag.clone()))
+    let v = jv_obj_set(v, "_ts", JVal.Num(std.text.show(c.ts)))
+    let v = jv_obj_set(v, "_docs", JVal.Str("docs/".clone()))
+    let v = jv_obj_set(v, "_sprocs", JVal.Str("sprocs/".clone()))
+    let v = jv_obj_set(v, "_triggers", JVal.Str("triggers/".clone()))
+    let v = jv_obj_set(v, "_udfs", JVal.Str("udfs/".clone()))
+    let v = jv_obj_set(v, "_conflicts", JVal.Str("conflicts/".clone()))
+    if jv_get(jv_clone(v), "indexingPolicy").is_none() {
+        v = jv_obj_set(v, "indexingPolicy", default_indexing_policy())
+    }
+    if jv_get(jv_clone(v), "conflictResolutionPolicy").is_none() {
+        v = jv_obj_set(v, "conflictResolutionPolicy", default_conflict_policy())
+    }
+    if jv_get(jv_clone(v), "geospatialConfig").is_none() {
+        v = jv_obj_set(v, "geospatialConfig", default_geospatial_config())
+    }
+    v
+}
+
+fn item_output(item: Item, db_id: str, coll_id: str, coll_rid: str) -> JVal {
+    let base = match jv_clone(item.doc) {
+        .Obj(fs) => JVal.Obj(jv_obj_without_system(fs)),
+        _ => jv_clone(item.doc),
+    }
+    let v = jv_obj_set(base, "_rid", JVal.Str("${coll_rid}.${item.id}"))
+    let v = jv_obj_set(v, "_self", JVal.Str("dbs/${db_id}/colls/${coll_id}/docs/${item.id}/"))
+    let v = jv_obj_set(v, "_etag", JVal.Str(item.etag.clone()))
+    let v = jv_obj_set(v, "_ts", JVal.Num(std.text.show(item.ts)))
+    let v = jv_obj_set(v, "_attachments", JVal.Str("attachments/".clone()))
+    v
+}
+
+fn clone_item(it: Item) -> Item {
+    Item {
+        id: it.id.clone(),
+        pk_key: it.pk_key.clone(),
+        doc: jv_clone(it.doc),
+        etag: it.etag.clone(),
+        ts: it.ts,
+        expires_ns: it.expires_ns,
+    }
+}
+
+fn clone_container(c: Container) -> Container {
+    let items = Vec.with_capacity(c.items.len())
+    for it in c.items {
+        items.push(clone_item(it))
+    }
+    Container {
+        id: c.id.clone(),
+        rid: c.rid.clone(),
+        self_path: c.self_path.clone(),
+        etag: c.etag.clone(),
+        ts: c.ts,
+        props: jv_clone(c.props),
+        pk_paths: clone_strings(c.pk_paths),
+        default_ttl: c.default_ttl,
+        items: items,
+    }
+}
+
+pub fn clone_strings(xs: Vec<str>) -> Vec<str> {
+    let out = Vec.with_capacity(xs.len())
+    for x in xs {
+        out.push(x.clone())
+    }
+    out
+}
+
+fn find_db_index(s: Store, id: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < s.databases.len() {
+        if s.databases[i].id == id {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+fn find_coll_index(db: Database, id: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < db.containers.len() {
+        if db.containers[i].id == id {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn list_databases(s: Store) -> Vec<JVal> {
+    let out = Vec.with_capacity(s.databases.len())
+    let i: u64 = 0
+    while i < s.databases.len() {
+        out.push(database_output(s.databases[i]))
+        i += 1
+    }
+    out
+}
+
+pub fn create_database(mut s: Store, body: JVal, now_ns: i64) -> JVal fails { ApiError } {
+    let id = match body_id(jv_clone(body)) {
+        .Some(v) => v,
+        .None => fail err_invalid_id(),
+    }
+    if !valid_id(id) {
+        fail err_invalid_id()
+    }
+    if find_db_index(s, id).is_some() {
+        fail err_conflict("A database with the specified id already exists.")
+    }
+    let seq = next_seq(mut s)
+    let etag = make_etag(mut s)
+    let rid = make_rid("db", seq)
+    let self_path = "dbs/${id}/"
+    let db = Database {
+        id: id.clone(),
+        rid: rid,
+        self_path: self_path,
+        etag: etag,
+        ts: now_secs(now_ns),
+        props: jv_clone(body),
+        containers: Vec.new(),
+    }
+    let out = database_output(db)
+    s.databases.push(db)
+    out
+}
+
+pub fn list_containers(s: Store, db_id: str) -> Option<Vec<JVal>> {
+    match find_db_index(s, db_id) {
+        .None => .None,
+        .Some(idx) => {
+            let db = s.databases[idx]
+            let out = Vec.with_capacity(db.containers.len())
+            let i: u64 = 0
+            while i < db.containers.len() {
+                out.push(container_output(db.containers[i]))
+                i += 1
+            }
+            .Some(out)
+        },
+    }
+}
+
+pub fn read_database(s: Store, id: str) -> Option<JVal> {
+    match find_db_index(s, id) {
+        .Some(i) => .Some(database_output(s.databases[i])),
+        .None => .None,
+    }
+}
+
+pub fn read_database_etag(s: Store, id: str) -> Option<str> {
+    match find_db_index(s, id) {
+        .Some(i) => .Some(s.databases[i].etag.clone()),
+        .None => .None,
+    }
+}
+
+pub fn replace_database(mut s: Store, id: str, body: JVal, now_ns: i64) -> JVal fails { ApiError } {
+    let idx = match find_db_index(s, id) {
+        .Some(i) => i,
+        .None => fail err_not_found("The specified database does not exist."),
+    }
+    let body_id_opt = body_id(jv_clone(body))
+    match body_id_opt {
+        .Some(bid) => if bid != id { fail bad_request("BadRequest", "The database id in the body must match the URL.") },
+        .None => fail err_invalid_id(),
+    }
+    let etag = make_etag(mut s)
+    s.databases[idx].props = jv_clone(body)
+    s.databases[idx].etag = etag
+    s.databases[idx].ts = now_secs(now_ns)
+    database_output(s.databases[idx])
+}
+
+pub fn delete_database(mut s: Store, id: str) -> Option<str> fails { ApiError } {
+    let idx = match find_db_index(s, id) {
+        .Some(i) => i,
+        .None => fail err_not_found("The specified database does not exist."),
+    }
+    let etag = s.databases[idx].etag.clone()
+    let out = Vec.with_capacity(s.databases.len() - 1)
+    let i: u64 = 0
+    while i < s.databases.len() {
+        if i != idx {
+            out.push(clone_database(s.databases[i]))
+        }
+        i += 1
+    }
+    s.databases = out
+    .Some(etag)
+}
+
+fn clone_database(db: Database) -> Database {
+    let cs = Vec.with_capacity(db.containers.len())
+    for c in db.containers {
+        cs.push(clone_container(c))
+    }
+    Database {
+        id: db.id.clone(),
+        rid: db.rid.clone(),
+        self_path: db.self_path.clone(),
+        etag: db.etag.clone(),
+        ts: db.ts,
+        props: jv_clone(db.props),
+        containers: cs,
+    }
+}
+
+fn extract_pk_path(doc: JVal, path: str) -> JVal {
+    let t = path.trim()
+    let start: u64 = 0
+    if t.len() > 0 && t.byte(0) == '/' {
+        start = 1
+    }
+    let cur = jv_clone(doc)
+    let pos = start
+    while pos <= t.len() {
+        if pos == t.len() || t.byte(pos) == '/' {
+            if pos > start {
+                let seg = t[start..pos].clone()
+                cur = jv_get_or_undefined(cur, seg)
+            }
+            start = pos + 1
+        }
+        pos += 1
+    }
+    cur
+}
+
+fn pk_paths_of(props: JVal) -> Vec<str> {
+    let out = Vec.new()
+    match jv_get(props, "partitionKey") {
+        .Some(pk) => match jv_get(pk, "paths") {
+            .Some(JVal.Arr(items)) => {
+                let i: u64 = 0
+                while i < items.len() {
+                    match items[i] {
+                        .Str(s) => out.push(s.clone()),
+                        _ => {},
+                    }
+                    i += 1
+                }
+            },
+            _ => {},
+        },
+        .None => {},
+    }
+    out
+}
+
+fn default_ttl_of(props: JVal) -> i64 {
+    match jv_get_i64(props, "defaultTtl") {
+        .Some(v) => v,
+        .None => 0,
+    }
+}
+
+pub fn compute_pk_key(container: Container, doc: JVal) -> str {
+    if container.pk_paths.len() == 0 {
+        return "".clone()
+    }
+    if container.pk_paths.len() == 1 {
+        let path = container.pk_paths[0]
+        let v = extract_pk_path(doc, path)
+        return jval_to_str(v)
+    }
+    let vals = Vec.with_capacity(container.pk_paths.len())
+    let i: u64 = 0
+    while i < container.pk_paths.len() {
+        vals.push(extract_pk_path(jv_clone(doc), container.pk_paths[i]))
+        i += 1
+    }
+    jval_to_str(JVal.Arr(vals))
+}
+
+pub fn pk_key_from_header(container: Container, header: str) -> Option<str> {
+    let v = match parse_jval(header) {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    match v {
+        .Arr(items) => {
+            if container.pk_paths.len() <= 1 {
+                if items.len() == 0 {
+                    return .Some("".clone())
+                }
+                return .Some(jval_to_str(jv_clone(items[0])))
+            }
+            let vals = Vec.with_capacity(items.len())
+            let i: u64 = 0
+            while i < items.len() {
+                vals.push(jv_clone(items[i]))
+                i += 1
+            }
+            .Some(jval_to_str(JVal.Arr(vals)))
+        },
+        _ => .None,
+    }
+}
+
+fn compute_expiry(body: JVal, container: Container, now_ns: i64) -> i64 {
+    let enabled = container.default_ttl != 0
+    if !enabled {
+        return 0
+    }
+    match jv_get_i64(body, "ttl") {
+        .Some(t) => {
+            if t < 0 {
+                return 0
+            }
+            if t == 0 {
+                return now_ns
+            }
+            return now_ns + t * 1000000000i64
+        },
+        .None => {
+            if container.default_ttl > 0 {
+                return now_ns + container.default_ttl * 1000000000i64
+            }
+            0
+        },
+    }
+}
+
+pub fn create_container(mut s: Store, db_id: str, body: JVal, now_ns: i64) -> JVal fails { ApiError } {
+    let db_idx = match find_db_index(s, db_id) {
+        .Some(i) => i,
+        .None => fail err_not_found("The specified database does not exist."),
+    }
+    let id = match body_id(jv_clone(body)) {
+        .Some(v) => v,
+        .None => fail err_invalid_id(),
+    }
+    if !valid_id(id) {
+        fail err_invalid_id()
+    }
+    let db = s.databases[db_idx]
+    if find_coll_index(db, id).is_some() {
+        fail err_conflict("A collection with the specified id already exists.")
+    }
+    let seq = next_seq(mut s)
+    let etag = make_etag(mut s)
+    let rid = make_rid("co", seq)
+    let self_path = "dbs/${db_id}/colls/${id}/"
+    let pk_paths = pk_paths_of(jv_clone(body))
+    let default_ttl = default_ttl_of(jv_clone(body))
+    let c = Container {
+        id: id,
+        rid: rid,
+        self_path: self_path,
+        etag: etag,
+        ts: now_secs(now_ns),
+        props: jv_clone(body),
+        pk_paths: pk_paths,
+        default_ttl: default_ttl,
+        items: Vec.new(),
+    }
+    let out = container_output(c)
+    s.databases[db_idx].containers.push(c)
+    out
+}
+
+pub fn read_container(s: Store, db_id: str, coll_id: str) -> Option<JVal> {
+    let db_idx = match find_db_index(s, db_id) {
+        .Some(i) => i,
+        .None => return .None,
+    }
+    let db = s.databases[db_idx]
+    match find_coll_index(db, coll_id) {
+        .Some(ci) => .Some(container_output(db.containers[ci])),
+        .None => .None,
+    }
+}
+
+pub fn read_container_etag(s: Store, db_id: str, coll_id: str) -> Option<str> {
+    let db_idx = match find_db_index(s, db_id) {
+        .Some(i) => i,
+        .None => return .None,
+    }
+    let db = s.databases[db_idx]
+    match find_coll_index(db, coll_id) {
+        .Some(ci) => .Some(db.containers[ci].etag.clone()),
+        .None => .None,
+    }
+}
+
+pub fn replace_container(mut s: Store, db_id: str, coll_id: str, body: JVal, now_ns: i64) -> JVal fails { ApiError } {
+    let db_idx = match find_db_index(s, db_id) {
+        .Some(i) => i,
+        .None => fail err_not_found("The specified database does not exist."),
+    }
+    let ci = {
+        let db = s.databases[db_idx]
+        match find_coll_index(db, coll_id) {
+            .Some(i) => i,
+            .None => fail err_not_found("The specified collection does not exist."),
+        }
+    }
+    match body_id(jv_clone(body)) {
+        .Some(bid) => if bid != coll_id { fail bad_request("BadRequest", "The collection id in the body must match the URL.") },
+        .None => fail err_invalid_id(),
+    }
+    let etag = make_etag(mut s)
+    let pk_paths = pk_paths_of(jv_clone(body))
+    let default_ttl = default_ttl_of(jv_clone(body))
+    s.databases[db_idx].containers[ci].props = jv_clone(body)
+    s.databases[db_idx].containers[ci].etag = etag
+    s.databases[db_idx].containers[ci].ts = now_secs(now_ns)
+    s.databases[db_idx].containers[ci].pk_paths = pk_paths
+    s.databases[db_idx].containers[ci].default_ttl = default_ttl
+    container_output(s.databases[db_idx].containers[ci])
+}
+
+pub fn delete_container(mut s: Store, db_id: str, coll_id: str) -> Option<str> fails { ApiError } {
+    let db_idx = match find_db_index(s, db_id) {
+        .Some(i) => i,
+        .None => fail err_not_found("The specified database does not exist."),
+    }
+    let ci = {
+        let db = s.databases[db_idx]
+        match find_coll_index(db, coll_id) {
+            .Some(i) => i,
+            .None => fail err_not_found("The specified collection does not exist."),
+        }
+    }
+    let etag = s.databases[db_idx].containers[ci].etag.clone()
+    let out = Vec.with_capacity(s.databases[db_idx].containers.len() - 1)
+    let i: u64 = 0
+    while i < s.databases[db_idx].containers.len() {
+        if i != ci {
+            out.push(clone_container(s.databases[db_idx].containers[i]))
+        }
+        i += 1
+    }
+    s.databases[db_idx].containers = out
+    .Some(etag)
+}
+
+pub fn purge_expired(mut s: Store, now_ns: i64) {
+    let di: u64 = 0
+    while di < s.databases.len() {
+        let ci: u64 = 0
+        while ci < s.databases[di].containers.len() {
+            let c = s.databases[di].containers[ci]
+            let any = false
+            let kept = Vec.with_capacity(c.items.len())
+            let ii: u64 = 0
+            while ii < c.items.len() {
+                let it = c.items[ii]
+                if it.expires_ns > 0 && now_ns >= it.expires_ns {
+                    any = true
+                } else {
+                    kept.push(clone_item(it))
+                }
+                ii += 1
+            }
+            if any {
+                s.databases[di].containers[ci].items = kept
+            }
+            ci += 1
+        }
+        di += 1
+    }
+}
+
+fn get_container_context(s: Store, db_id: str, coll_id: str) -> Option<(u64, u64)> {
+    let db_idx = match find_db_index(s, db_id) {
+        .Some(i) => i,
+        .None => return .None,
+    }
+    let db = s.databases[db_idx]
+    match find_coll_index(db, coll_id) {
+        .Some(ci) => .Some((db_idx, ci)),
+        .None => .None,
+    }
+}
+
+fn find_item_index(c: Container, id: str, pk_key: Option<str>) -> Option<u64> {
+    let i: u64 = 0
+    while i < c.items.len() {
+        let it = c.items[i]
+        if it.id == id {
+            match pk_key {
+                .Some(k) => if it.pk_key == k { return .Some(i) },
+                .None => return .Some(i),
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+fn header_value(headers: Vec<Header>, name: str) -> str {
+    let i: u64 = 0
+    while i < headers.len() {
+        if std.text.eq_ignore_ascii_case(headers[i].name, name) {
+            return headers[i].value.clone()
+        }
+        i += 1
+    }
+    "".clone()
+}
+
+fn check_etag_conditions(existing_etag: Option<str>, if_match: str, if_none_match: str) -> bool {
+    let has = existing_etag.is_some()
+    let etag = existing_etag ?? "".clone()
+    if if_match.len() > 0 {
+        if !has { return false }
+        if if_match != "*" && if_match != etag { return false }
+    }
+    if if_none_match.len() > 0 {
+        if has {
+            if if_none_match == "*" || if_none_match == etag { return false }
+        }
+    }
+    true
+}
+
+fn strip_item_system(doc: JVal) -> JVal {
+    match doc {
+        .Obj(fields) => JVal.Obj(jv_obj_without_system(fields)),
+        _ => doc,
+    }
+}
+
+pub fn list_item_docs(s: Store, db_id: str, coll_id: str, pk_header: str) -> Option<Vec<JVal>> {
+    let ctx = match get_container_context(s, db_id, coll_id) {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    let c = s.databases[ctx.0].containers[ctx.1]
+    let pk_filter: Option<str> = if pk_header.len() > 0 {
+        match pk_key_from_header(c, pk_header) {
+            .Some(k) => .Some(k),
+            .None => return .None,
+        }
+    } else { .None }
+    let out = Vec.with_capacity(c.items.len())
+    let i: u64 = 0
+    while i < c.items.len() {
+        let it = c.items[i]
+        let keep = match pk_filter {
+            .Some(k) => it.pk_key == k,
+            .None => true,
+        }
+        if keep {
+            out.push(item_output(it, db_id, coll_id, c.rid))
+        }
+        i += 1
+    }
+    .Some(out)
+}
+
+pub fn get_item(s: Store, db_id: str, coll_id: str, id: str, pk_header: str) -> Option<ItemView> fails { ApiError } {
+    let ctx = match get_container_context(s, db_id, coll_id) {
+        .Some(x) => x,
+        .None => fail err_not_found("The specified collection does not exist."),
+    }
+    let c = s.databases[ctx.0].containers[ctx.1]
+    let pk_opt: Option<str> = if pk_header.len() > 0 {
+        match pk_key_from_header(c, pk_header) {
+            .Some(k) => .Some(k),
+            .None => fail bad_request("BadRequest", "The partition key header is invalid."),
+        }
+    } else { .None }
+    let idx = match find_item_index(c, id, pk_opt) {
+        .Some(i) => i,
+        .None => fail err_not_found("Entity with the specified id does not exist in the system."),
+    }
+    let it = c.items[idx]
+    .Some(ItemView { doc: item_output(it, db_id, coll_id, c.rid), etag: it.etag.clone(), created: false })
+}
+
+pub fn create_or_upsert_item(
+    mut s: Store,
+    db_id: str,
+    coll_id: str,
+    body: JVal,
+    pk_header: str,
+    upsert: bool,
+    if_match: str,
+    if_none_match: str,
+    now_ns: i64,
+) -> ItemView fails { ApiError } {
+    let ctx = match get_container_context(s, db_id, coll_id) {
+        .Some(x) => x,
+        .None => fail err_not_found("The specified collection does not exist."),
+    }
+    if !jv_is_object(jv_clone(body)) {
+        fail err_body_object()
+    }
+    let id = match body_id(jv_clone(body)) {
+        .Some(v) => v,
+        .None => fail err_invalid_id(),
+    }
+    if !valid_id(id) {
+        fail err_invalid_id()
+    }
+    let doc = strip_item_system(jv_clone(body))
+    // Need an owned copy of container metadata for pk/ttl computations.
+    let cmeta = clone_container(s.databases[ctx.0].containers[ctx.1])
+    let pk_key = compute_pk_key(cmeta, jv_clone(doc))
+    if pk_header.len() > 0 {
+        match pk_key_from_header(cmeta, pk_header) {
+            .Some(hk) => {
+                if hk != pk_key {
+                    fail bad_request("BadRequest", "The partition key in the header does not match the item.")
+                }
+            },
+            .None => fail bad_request("BadRequest", "The partition key header is invalid."),
+        }
+    }
+    let existing_idx: Option<u64> = if pk_key.len() > 0 {
+        find_item_index(s.databases[ctx.0].containers[ctx.1], id, .Some(pk_key.clone()))
+    } else {
+        find_item_index(s.databases[ctx.0].containers[ctx.1], id, .None)
+    }
+    let existing_etag: Option<str> = match existing_idx {
+        .Some(i) => .Some(s.databases[ctx.0].containers[ctx.1].items[i].etag.clone()),
+        .None => .None,
+    }
+    if !upsert && existing_idx.is_some() {
+        fail err_conflict("Entity with the specified id already exists in the system.")
+    }
+    if !check_etag_conditions(existing_etag, if_match, if_none_match) {
+        fail err_precondition("The specified precondition is not met.")
+    }
+    let etag = make_etag(mut s)
+    let ts = now_secs(now_ns)
+    let expires = compute_expiry(jv_clone(doc), cmeta, now_ns)
+    let created = existing_idx.is_none()
+    let item = Item {
+        id: id,
+        pk_key: pk_key,
+        doc: doc,
+        etag: etag,
+        ts: ts,
+        expires_ns: expires,
+    }
+    match existing_idx {
+        .Some(idx) => {
+            s.databases[ctx.0].containers[ctx.1].items[idx] = clone_item(item)
+            let stored = s.databases[ctx.0].containers[ctx.1].items[idx]
+            let c = s.databases[ctx.0].containers[ctx.1]
+            ItemView { doc: item_output(stored, db_id, coll_id, c.rid), etag: stored.etag.clone(), created: false }
+        },
+        .None => {
+            s.databases[ctx.0].containers[ctx.1].items.push(item)
+            let c = s.databases[ctx.0].containers[ctx.1]
+            let len = c.items.len()
+            let stored = c.items[len - 1]
+            ItemView { doc: item_output(stored, db_id, coll_id, c.rid), etag: stored.etag.clone(), created: true }
+        },
+    }
+}
+
+pub fn replace_item(
+    mut s: Store,
+    db_id: str,
+    coll_id: str,
+    id: str,
+    body: JVal,
+    pk_header: str,
+    if_match: str,
+    if_none_match: str,
+    now_ns: i64,
+) -> ItemView fails { ApiError } {
+    let ctx = match get_container_context(s, db_id, coll_id) {
+        .Some(x) => x,
+        .None => fail err_not_found("The specified collection does not exist."),
+    }
+    if !jv_is_object(jv_clone(body)) {
+        fail err_body_object()
+    }
+    match body_id(jv_clone(body)) {
+        .Some(bid) => if bid != id { fail bad_request("BadRequest", "The id in the body must match the URL.") },
+        .None => fail err_invalid_id(),
+    }
+    let doc = strip_item_system(jv_clone(body))
+    let cmeta = clone_container(s.databases[ctx.0].containers[ctx.1])
+    let pk_key = compute_pk_key(cmeta, jv_clone(doc))
+    if pk_header.len() > 0 {
+        match pk_key_from_header(cmeta, pk_header) {
+            .Some(hk) => if hk != pk_key { fail bad_request("BadRequest", "The partition key in the header does not match the item.") },
+            .None => fail bad_request("BadRequest", "The partition key header is invalid."),
+        }
+    }
+    let idx = match find_item_index(s.databases[ctx.0].containers[ctx.1], id, .Some(pk_key.clone())) {
+        .Some(i) => i,
+        .None => fail err_not_found("Entity with the specified id does not exist in the system."),
+    }
+    let etag_old = s.databases[ctx.0].containers[ctx.1].items[idx].etag.clone()
+    if !check_etag_conditions(.Some(etag_old), if_match, if_none_match) {
+        fail err_precondition("The specified precondition is not met.")
+    }
+    let etag = make_etag(mut s)
+    let ts = now_secs(now_ns)
+    let expires = compute_expiry(jv_clone(doc), cmeta, now_ns)
+    let updated = Item {
+        id: id.clone(),
+        pk_key: pk_key,
+        doc: doc,
+        etag: etag,
+        ts: ts,
+        expires_ns: expires,
+    }
+    s.databases[ctx.0].containers[ctx.1].items[idx] = clone_item(updated)
+    let stored = s.databases[ctx.0].containers[ctx.1].items[idx]
+    let c = s.databases[ctx.0].containers[ctx.1]
+    ItemView { doc: item_output(stored, db_id, coll_id, c.rid), etag: stored.etag.clone(), created: false }
+}
+
+pub fn delete_item(
+    mut s: Store,
+    db_id: str,
+    coll_id: str,
+    id: str,
+    pk_header: str,
+    if_match: str,
+    if_none_match: str,
+) -> str fails { ApiError } {
+    let ctx = match get_container_context(s, db_id, coll_id) {
+        .Some(x) => x,
+        .None => fail err_not_found("The specified collection does not exist."),
+    }
+    let cmeta = clone_container(s.databases[ctx.0].containers[ctx.1])
+    let pk_opt: Option<str> = if pk_header.len() > 0 {
+        match pk_key_from_header(cmeta, pk_header) {
+            .Some(k) => .Some(k),
+            .None => fail bad_request("BadRequest", "The partition key header is invalid."),
+        }
+    } else { .None }
+    let idx = match find_item_index(s.databases[ctx.0].containers[ctx.1], id, pk_opt) {
+        .Some(i) => i,
+        .None => fail err_not_found("Entity with the specified id does not exist in the system."),
+    }
+    let old_etag = s.databases[ctx.0].containers[ctx.1].items[idx].etag.clone()
+    if !check_etag_conditions(.Some(old_etag), if_match, if_none_match) {
+        fail err_precondition("The specified precondition is not met.")
+    }
+    let c = s.databases[ctx.0].containers[ctx.1]
+    let out = Vec.with_capacity(c.items.len() - 1)
+    let i: u64 = 0
+    while i < c.items.len() {
+        if i != idx {
+            out.push(clone_item(c.items[i]))
+        }
+        i += 1
+    }
+    let etag = c.items[idx].etag.clone()
+    s.databases[ctx.0].containers[ctx.1].items = out
+    etag
+}
+
+pub fn patch_item(
+    mut s: Store,
+    db_id: str,
+    coll_id: str,
+    id: str,
+    patch_body: JVal,
+    pk_header: str,
+    if_match: str,
+    if_none_match: str,
+    now_ns: i64,
+) -> ItemView fails { ApiError } {
+    let ctx = match get_container_context(s, db_id, coll_id) {
+        .Some(x) => x,
+        .None => fail err_not_found("The specified collection does not exist."),
+    }
+    let cmeta = clone_container(s.databases[ctx.0].containers[ctx.1])
+    let pk_opt: Option<str> = if pk_header.len() > 0 {
+        match pk_key_from_header(cmeta, pk_header) {
+            .Some(k) => .Some(k),
+            .None => fail bad_request("BadRequest", "The partition key header is invalid."),
+        }
+    } else { .None }
+    let idx = match find_item_index(s.databases[ctx.0].containers[ctx.1], id, pk_opt) {
+        .Some(i) => i,
+        .None => fail err_not_found("Entity with the specified id does not exist in the system."),
+    }
+    let old = clone_item(s.databases[ctx.0].containers[ctx.1].items[idx])
+    if !check_etag_conditions(.Some(old.etag.clone()), if_match, if_none_match) {
+        fail err_precondition("The specified precondition is not met.")
+    }
+    let full_doc = item_output(old, db_id, coll_id, cmeta.rid.clone())
+    match jv_get(jv_clone(patch_body), "condition") {
+        .Some(cond) => match cond {
+            .Str(cs) => {
+                if cs.trim().len() > 0 && !eval_condition(cs, jv_clone(full_doc), Vec.new()) {
+                    fail err_precondition("The patch filter predicate did not match the item.")
+                }
+            },
+            _ => fail bad_request("BadRequest", "The patch condition must be a string."),
+        },
+        .None => {},
+    }
+    let ops = match jv_get(jv_clone(patch_body), "operations") {
+        .Some(JVal.Arr(items)) => items,
+        _ => fail bad_request("BadRequest", "The patch request must contain an operations array."),
+    }
+    let work = jv_clone(old.doc)
+    let i: u64 = 0
+    while i < ops.len() {
+        let op_obj = jv_clone(ops[i])
+        let op_name = match jv_get_str(jv_clone(op_obj), "op") {
+            .Some(s) => ascii_lower(s),
+            .None => fail bad_request("BadRequest", "Each patch operation must contain an op."),
+        }
+        if op_name == "incr" {
+            let path = match jv_get_str(jv_clone(op_obj), "path") {
+                .Some(p) => p,
+                .None => fail bad_request("BadRequest", "The patch operation is missing a path."),
+            }
+            let delta = match jv_get(op_obj, "value") {
+                .Some(v) => v,
+                .None => JVal.Undefined,
+            }
+            let current = match get_pointer(jv_clone(work), path) {
+                .Some(v) => v,
+                .None => fail bad_request("BadRequest", "The patch incr path does not exist."),
+            }
+            let sum = match jv_add_number(current, delta) {
+                .Some(v) => v,
+                .None => fail bad_request("BadRequest", "The patch incr path is not numeric."),
+            }
+            match apply_patch_path(jv_clone(work), path, "set", sum) {
+                PatchResult.Ok { val: updated } => work = updated,
+                .Missing => fail bad_request("BadRequest", "The patch incr path does not exist."),
+                .Invalid { message: m } => fail bad_request("BadRequest", m),
+            }
+            i += 1
+            continue
+        }
+        if op_name == "move" || op_name == "copy" {
+            let from_path = match jv_get_str(jv_clone(op_obj), "from") {
+                .Some(p) => p,
+                .None => fail bad_request("BadRequest", "The patch move/copy operation is missing from."),
+            }
+            let dst_path = match jv_get_str(jv_clone(op_obj), "path") {
+                .Some(p) => p,
+                .None => fail bad_request("BadRequest", "The patch move/copy operation is missing path."),
+            }
+            let val = match get_pointer(jv_clone(work), from_path.clone()) {
+                .Some(v) => v,
+                .None => fail bad_request("BadRequest", "The patch move/copy source path does not exist."),
+            }
+            if op_name == "move" {
+                match apply_patch_path(jv_clone(work), from_path, "remove", JVal.Undefined) {
+                    PatchResult.Ok { val: updated } => work = updated,
+                    .Missing => fail bad_request("BadRequest", "The patch move source path does not exist."),
+                    .Invalid { message: m } => fail bad_request("BadRequest", m),
+                }
+            }
+            match apply_patch_path(jv_clone(work), dst_path, "set", val) {
+                PatchResult.Ok { val: updated } => work = updated,
+                .Missing => fail bad_request("BadRequest", "The patch destination path is invalid."),
+                .Invalid { message: m } => fail bad_request("BadRequest", m),
+            }
+            i += 1
+            continue
+        }
+        if op_name == "add" || op_name == "set" || op_name == "replace" || op_name == "remove" {
+            let path = match jv_get_str(jv_clone(op_obj), "path") {
+                .Some(p) => p,
+                .None => fail bad_request("BadRequest", "The patch operation is missing a path."),
+            }
+            let val = match jv_get(op_obj, "value") {
+                .Some(v) => v,
+                .None => JVal.Undefined,
+            }
+            match apply_patch_path(jv_clone(work), path, op_name, val) {
+                PatchResult.Ok { val: updated } => work = updated,
+                .Missing => fail bad_request("BadRequest", "The patch path does not exist."),
+                .Invalid { message: m } => fail bad_request("BadRequest", m),
+            }
+            i += 1
+            continue
+        }
+        fail bad_request("BadRequest", "The patch operation '${op_name}' is not supported.")
+    }
+    if !jv_is_object(jv_clone(work)) {
+        fail bad_request("BadRequest", "The patched document is not an object.")
+    }
+    let new_id = match body_id(jv_clone(work)) {
+        .Some(v) => v,
+        .None => fail bad_request("BadRequest", "The patched document must retain its id."),
+    }
+    if new_id != id {
+        fail bad_request("BadRequest", "The patch cannot change the document id.")
+    }
+    let new_pk = compute_pk_key(cmeta, jv_clone(work))
+    if pk_opt is .Some(k) && new_pk != k {
+        fail bad_request("BadRequest", "The patch cannot change the partition key.")
+    }
+    let etag = make_etag(mut s)
+    let ts = now_secs(now_ns)
+    let expires = compute_expiry(jv_clone(work), cmeta, now_ns)
+    let updated = Item {
+        id: id.clone(),
+        pk_key: new_pk,
+        doc: work,
+        etag: etag,
+        ts: ts,
+        expires_ns: expires,
+    }
+    s.databases[ctx.0].containers[ctx.1].items[idx] = clone_item(updated)
+    let stored = s.databases[ctx.0].containers[ctx.1].items[idx]
+    let c = s.databases[ctx.0].containers[ctx.1]
+    ItemView { doc: item_output(stored, db_id, coll_id, c.rid), etag: stored.etag.clone(), created: false }
+}
+
+pub fn delete_items_by_pk(mut s: Store, db_id: str, coll_id: str, pk_header: str) -> bool {
+    let ctx = match get_container_context(s, db_id, coll_id) {
+        .Some(x) => x,
+        .None => return false,
+    }
+    let c = s.databases[ctx.0].containers[ctx.1]
+    let pk_filter: Option<str> = if pk_header.len() > 0 {
+        match pk_key_from_header(c, pk_header) {
+            .Some(k) => .Some(k),
+            .None => return false,
+        }
+    } else { .None }
+    let kept = Vec.new()
+    let i: u64 = 0
+    while i < c.items.len() {
+        let it = c.items[i]
+        let remove = match pk_filter {
+            .Some(k) => it.pk_key == k,
+            .None => false,
+        }
+        if !remove {
+            kept.push(clone_item(it))
+        }
+        i += 1
+    }
+    s.databases[ctx.0].containers[ctx.1].items = kept
+    true
+}
+
+pub fn snapshot_items(s: Store, db_id: str, coll_id: str) -> Option<Vec<Item>> {
+    let ctx = match get_container_context(s, db_id, coll_id) {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    let c = s.databases[ctx.0].containers[ctx.1]
+    let out = Vec.with_capacity(c.items.len())
+    for it in c.items {
+        out.push(clone_item(it))
+    }
+    .Some(out)
+}
+
+pub fn restore_items(mut s: Store, db_id: str, coll_id: str, items: Vec<Item>) {
+    let ctx = match get_container_context(s, db_id, coll_id) {
+        .Some(x) => x,
+        .None => return,
+    }
+    let out = Vec.with_capacity(items.len())
+    for it in items {
+        out.push(clone_item(it))
+    }
+    s.databases[ctx.0].containers[ctx.1].items = out
+}
+
+pub fn container_has_context(s: Store, db_id: str, coll_id: str) -> bool {
+    get_container_context(s, db_id, coll_id).is_some()
+}
+
+pub fn container_rid(s: Store, db_id: str, coll_id: str) -> str {
+    match get_container_context(s, db_id, coll_id) {
+        .Some(ctx) => s.databases[ctx.0].containers[ctx.1].rid.clone(),
+        .None => "".clone(),
+    }
+}

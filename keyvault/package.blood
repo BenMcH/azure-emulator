@@ -1,0 +1,12 @@
+Package {
+    name: "keyvault"
+    version: "0.1.0"
+    entry: "keyvault.main"
+    ffi: Ffi {
+        symbols: ["kv_tls_*"]
+        linux: Link {
+            c_sources: ["tls_shim.c"]
+            libs: ["dl"]
+        }
+    }
+}

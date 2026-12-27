@@ -1,0 +1,2235 @@
+namespace blob
+
+pub fn quote_etag(etag: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(etag.len() + 2)
+    b.push_byte('"')
+    b.push_str(etag)
+    b.push_byte('"')
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+pub fn unquoted(s: str) -> str {
+    let t = s.trim()
+    if t.len() >= 2 && t.starts_with("\"") && t.ends_with("\"") {
+        return t[1..t.len() - 1].clone()
+    }
+    t.clone()
+}
+
+pub fn parse_meta_headers(req: Request) -> Vec<Meta> {
+    let out = Vec.new()
+    for i in 0..req.headers.len() {
+        let hn = req.headers[i].name
+        if hn.starts_with("x-ms-meta-") {
+            let key = hn[10..hn.len()].clone()
+            out.push(Meta { name: key, value: req.headers[i].value.clone() })
+        }
+    }
+    out
+}
+
+pub fn parse_properties_header(req: Request) -> Vec<Meta> {
+    let out = Vec.new()
+    let raw = header(req, "x-ms-properties")
+    if raw.len() == 0 {
+        return out
+    }
+    let parts = raw.split(",")
+    for i in 0..parts.len() {
+        let part = parts[i]
+        let eq = try { part.find("=")? } catch { std.NotFound {} => std.u64.MAX }
+        if eq == std.u64.MAX {
+            continue
+        }
+        let key = part[0..eq].clone()
+        let val_b64 = part[eq + 1..part.len()].clone()
+        let decoded: Vec<u8> = try {
+            std.enc.base64_decode_vec_with(std.bytes.of_str(val_b64), .Standard, .Lenient)?
+        } catch {
+            std.Malformed { .. } => std.bytes.of_str(val_b64),
+        }
+        let value = std.text.from_utf8_lossy(decoded.view_of())
+        out.push(Meta { name: key, value: value })
+    }
+    out
+}
+
+pub fn parse_tags_header(req: Request) -> Vec<Meta> {
+    let out = Vec.new()
+    let raw = header(req, "x-ms-tags")
+    if raw.len() == 0 {
+        return out
+    }
+    let pairs = raw.split("&")
+    for i in 0..pairs.len() {
+        let pair = pairs[i]
+        let eq = try { pair.find("=")? } catch { std.NotFound {} => std.u64.MAX }
+        let k_raw: str = if eq == std.u64.MAX { pair.clone() } else { pair[0..eq].clone() }
+        let v_raw: str = if eq == std.u64.MAX { "" } else { pair[eq + 1..pair.len()].clone() }
+        let k = percent_decode(k_raw, true)
+        let v = percent_decode(v_raw, true)
+        out.push(Meta { name: k, value: v })
+    }
+    out
+}
+
+pub fn add_meta_headers(mut r: HttpResponse, ms: Vec<Meta>) {
+    for i in 0..ms.len() {
+        add_header(mut r, "x-ms-meta-${ms[i].name}", ms[i].value.clone())
+    }
+}
+
+pub fn add_acl_headers(mut r: HttpResponse, b: BlobRec) {
+    if b.owner.len() > 0 {
+        add_header(mut r, "x-ms-owner", b.owner.clone())
+    }
+    if b.group.len() > 0 {
+        add_header(mut r, "x-ms-group", b.group.clone())
+    }
+    if b.permissions.len() > 0 {
+        add_header(mut r, "x-ms-permissions", b.permissions.clone())
+    }
+    if b.acl.len() > 0 {
+        add_header(mut r, "x-ms-acl", b.acl.clone())
+    }
+}
+
+pub fn add_common_write_headers(mut r: HttpResponse, etag: str, last_ns: i64) {
+    add_header(mut r, "ETag", quote_etag(etag))
+    add_header(mut r, "Last-Modified", format_http_date(last_ns))
+    add_header(mut r, "x-ms-request-server-encrypted", "true")
+}
+
+pub fn add_common_read_headers(mut r: HttpResponse, etag: str, last_ns: i64) {
+    add_header(mut r, "ETag", quote_etag(etag))
+    add_header(mut r, "Last-Modified", format_http_date(last_ns))
+    add_header(mut r, "x-ms-lease-status", "unlocked")
+    add_header(mut r, "x-ms-lease-state", "available")
+    add_header(mut r, "x-ms-server-encrypted", "true")
+}
+
+pub fn add_blob_properties_headers(mut r: HttpResponse, b: BlobRec) {
+    add_header(mut r, "ETag", quote_etag(b.etag))
+    add_header(mut r, "Last-Modified", format_http_date(b.last_modified_ns))
+    add_header(mut r, "x-ms-creation-time", format_http_date(b.created_ns))
+    add_header(mut r, "x-ms-blob-type", b.blob_type.clone())
+    add_header(mut r, "Accept-Ranges", "bytes")
+    add_header(mut r, "x-ms-lease-status", "unlocked")
+    add_header(mut r, "x-ms-lease-state", "available")
+    add_header(mut r, "x-ms-server-encrypted", "true")
+    let resource_type = if b.is_dir { "directory" } else { "file" }
+    add_header(mut r, "x-ms-resource-type", resource_type)
+    let ct = if b.content_type.len() > 0 { b.content_type.clone() } else { "application/octet-stream".clone() }
+    add_header(mut r, "Content-Type", ct)
+    if b.content_encoding.len() > 0 {
+        add_header(mut r, "Content-Encoding", b.content_encoding.clone())
+    }
+    if b.content_language.len() > 0 {
+        add_header(mut r, "Content-Language", b.content_language.clone())
+    }
+    if b.content_disposition.len() > 0 {
+        add_header(mut r, "Content-Disposition", b.content_disposition.clone())
+    }
+    if b.cache_control.len() > 0 {
+        add_header(mut r, "Cache-Control", b.cache_control.clone())
+    }
+    if b.content_md5.len() > 0 {
+        add_header(mut r, "Content-MD5", b.content_md5.clone())
+    }
+    if b.blob_type == "AppendBlob" {
+        add_header(mut r, "x-ms-blob-committed-block-count", "1")
+    }
+    if b.blob_type == "PageBlob" {
+        add_header(mut r, "x-ms-blob-sequence-number", "0")
+    }
+    add_meta_headers(mut r, b.metadata)
+    add_acl_headers(mut r, b)
+}
+
+pub fn add_container_properties_headers(mut r: HttpResponse, c: ContainerRec) {
+    add_header(mut r, "ETag", quote_etag(c.etag))
+    add_header(mut r, "Last-Modified", format_http_date(c.last_modified_ns))
+    add_header(mut r, "x-ms-lease-status", "unlocked")
+    add_header(mut r, "x-ms-lease-state", "available")
+    add_header(mut r, "x-ms-has-immutability-policy", "false")
+    add_header(mut r, "x-ms-has-legal-hold", "false")
+    add_header(mut r, "x-ms-default-encryption-scope", "$$account-encryption-key")
+    add_header(mut r, "x-ms-deny-encryption-scope-override", "false")
+    if c.public_access.len() > 0 {
+        add_header(mut r, "x-ms-blob-public-access", c.public_access.clone())
+    }
+    if c.acl.len() > 0 {
+        add_header(mut r, "x-ms-acl", c.acl.clone())
+    }
+    add_meta_headers(mut r, c.metadata)
+}
+
+pub fn check_conditions(req: Request, exists: bool, etag: str, last_ns: i64, is_read: bool) -> u16 {
+    let if_match = header(req, "if-match")
+    if if_match.len() > 0 {
+        let ok = if if_match.trim() == "*" { exists } else { exists && etag_matches(if_match, etag) }
+        if !ok {
+            return 412
+        }
+    }
+    let if_none = header(req, "if-none-match")
+    if if_none.len() > 0 {
+        let matched = if if_none.trim() == "*" { exists } else { exists && etag_matches(if_none, etag) }
+        if matched {
+            if is_read { return 304 } else { return 412 }
+        }
+    }
+    let ims = header(req, "if-modified-since")
+    if ims.len() > 0 && exists {
+        match parse_http_date(ims) {
+            .Some(secs) => {
+                let last_sec = last_ns / 1_000_000_000
+                if last_sec <= secs {
+                    if is_read { return 304 } else { return 412 }
+                }
+            },
+            .None => {},
+        }
+    }
+    let ius = header(req, "if-unmodified-since")
+    if ius.len() > 0 && exists {
+        match parse_http_date(ius) {
+            .Some(secs) => {
+                if last_ns / 1_000_000_000 > secs {
+                    return 412
+                }
+            },
+            .None => {},
+        }
+    }
+    0
+}
+
+pub fn render_not_modified(etag: str, last_ns: i64) -> HttpResponse {
+    let r = response(304)
+    add_header(mut r, "ETag", quote_etag(etag))
+    add_header(mut r, "Last-Modified", format_http_date(last_ns))
+    r
+}
+
+pub fn path_segments(raw_path: str) -> Vec<str> {
+    let out = Vec.new()
+    let parts = raw_path.split("/")
+    for i in 0..parts.len() {
+        if parts[i].len() == 0 {
+            continue
+        }
+        out.push(percent_decode(parts[i], false))
+    }
+    out
+}
+
+pub fn join_path_segments(segs: Vec<str>, from: u64) -> str {
+    if from >= segs.len() {
+        return ""
+    }
+    let out = segs[from].clone()
+    let i = from + 1
+    while i < segs.len() {
+        out.push("/")
+        out.push(segs[i])
+        i += 1
+    }
+    out
+}
+
+pub fn include_has(req: Request, needle: str) -> bool {
+    let inc = header(req, "x-ms-include")
+    if inc.contains(needle) {
+        return true
+    }
+    let q = query_value(req, "include", "")
+    q.contains(needle)
+}
+
+pub fn get_account_index(mut s: Store, name: str) -> Option<u64> {
+    s.account_index(name)
+}
+
+
+pub fn push_metadata_xml(mut out: std.bytes.Bytes, ms: Vec<Meta>) {
+    if ms.len() == 0 {
+        return
+    }
+    out.push_str("<Metadata>")
+    for i in 0..ms.len() {
+        out.push_byte('<')
+        out.push_str(ms[i].name)
+        out.push_byte('>')
+        out.push_str(xml_escape(ms[i].value))
+        out.push_str("</")
+        out.push_str(ms[i].name)
+        out.push_byte('>')
+    }
+    out.push_str("</Metadata>")
+}
+
+pub fn parse_max_results(req: Request, fallback: u64) -> u64 {
+    let raw = query_value(req, "maxresults", "")
+    if raw.len() == 0 {
+        return fallback
+    }
+    let n = try { std.num.parse_u64(raw.trim())? } catch {
+        std.Malformed { .. } => fallback,
+        std.Overflow {} => fallback,
+    }
+    if n == 0 { fallback } else { n }
+}
+
+pub fn handle_list_containers(s: Store, req: Request, account: str) -> HttpResponse {
+    let ai_opt = s.account_index(account)
+    let ai: u64 = match ai_opt {
+        .Some(v) => v,
+        .None => 999999999,
+    }
+    let prefix = query_value(req, "prefix", "")
+    let marker = query_value(req, "marker", "")
+    let max_results = parse_max_results(req, 5000)
+    let names: Vec<str> = Vec.new()
+    if ai_opt is .Some(_) {
+        for i in 0..s.accounts[ai].containers.len() {
+            let nm = s.accounts[ai].containers[i].name.clone()
+            if nm.starts_with(prefix) {
+                if marker.len() == 0 || nm > marker {
+                    names.push(nm)
+                }
+            }
+        }
+    }
+    names.sort()
+    let page: Vec<str> = Vec.new()
+    let count = if names.len() > max_results { max_results } else { names.len() }
+    for i in 0..count {
+        page.push(names[i].clone())
+    }
+    let next = if names.len() > count { page[count - 1].clone() } else { "".clone() }
+    let xml = list_containers_xml(s, page, account, req, ai, next)
+    xml_response(200, xml)
+}
+
+pub fn list_containers_xml(s: Store, names: Vec<str>, account: str, req: Request, ai: u64, next: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024)
+    let host = header(req, "host")
+    let host_text = if host.len() > 0 { host } else { "127.0.0.1:10000".clone() }
+    out.push_str("<?xml version=\"1.0\" encoding=\"utf-8\"?>")
+    out.push_str("<EnumerationResults ServiceEndpoint=\"http://")
+    out.push_str(xml_escape(host_text))
+    out.push_byte('/')
+    out.push_str(xml_escape(account))
+    out.push_str("\"><Prefix>")
+    out.push_str(xml_escape(query_value(req, "prefix", "")))
+    out.push_str("</Prefix><Marker>")
+    out.push_str(xml_escape(query_value(req, "marker", "")))
+    out.push_str("</Marker><MaxResults>")
+    out.push_str(std.text.show(parse_max_results(req, 5000)))
+    out.push_str("</MaxResults><Containers>")
+    let with_meta = include_has(req, "metadata")
+    for i in 0..names.len() {
+        if ai < s.accounts.len() {
+            if s.accounts[ai].container_index(names[i]) is .Some(ci) {
+                let c = s.accounts[ai].containers[ci]
+                out.push_str("<Container><Name>")
+                out.push_str(xml_escape(c.name))
+                out.push_str("</Name><Properties><Last-Modified>")
+                out.push_str(format_http_date(c.last_modified_ns))
+                out.push_str("</Last-Modified><Etag>")
+                out.push_str(xml_escape(quote_etag(c.etag)))
+                out.push_str("</Etag><LeaseStatus>unlocked</LeaseStatus><LeaseState>available</LeaseState><HasImmutabilityPolicy>false</HasImmutabilityPolicy><HasLegalHold>false</HasLegalHold></Properties>")
+                if with_meta {
+                    push_metadata_xml(mut out, c.metadata)
+                }
+                out.push_str("</Container>")
+            }
+        }
+    }
+    out.push_str("</Containers><NextMarker>")
+    out.push_str(xml_escape(next))
+    out.push_str("</NextMarker></EnumerationResults>")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn handle_create_container(mut s: Store, req: Request, account: str, cname: str, now_ns: i64) -> HttpResponse fails { ApiError } {
+    let ai = s.ensure_account(account)
+    if s.accounts[ai].container_index(cname) is .Some(_) {
+        fail err_container_exists()
+    }
+    let etag = s.next_etag()
+    let metadata = parse_meta_headers(req)
+    let props = parse_properties_header(req)
+    let mlist = metadata
+    for i in 0..props.len() {
+        meta_set(mut mlist, props[i].name.clone(), props[i].value.clone())
+    }
+    let c = new_container(cname, now_ns, etag)
+    c.metadata = mlist
+    c.public_access = header(req, "x-ms-blob-public-access")
+    let lm = c.last_modified_ns
+    let r = response(201)
+    add_header(mut r, "ETag", quote_etag(c.etag))
+    add_header(mut r, "Last-Modified", format_http_date(lm))
+    add_header(mut r, "x-ms-request-server-encrypted", "true")
+    s.accounts[ai].containers.push(c)
+    r
+}
+
+pub fn handle_get_container(s: Store, req: Request, account: str, cname: str, now_ns: i64) -> HttpResponse fails { ApiError } {
+    let ai = match s.account_index(account) {
+        .Some(v) => v,
+        .None => fail err_container_not_found(),
+    }
+    let ci = match s.accounts[ai].container_index(cname) {
+        .Some(v) => v,
+        .None => fail err_container_not_found(),
+    }
+    let c = s.accounts[ai].containers[ci]
+    let cond = check_conditions(req, true, c.etag, c.last_modified_ns, true)
+    if cond == 304 {
+        return render_not_modified(c.etag, c.last_modified_ns)
+    }
+    if cond == 412 {
+        fail err_condition()
+    }
+    let r = response(200)
+    add_container_properties_headers(mut r, c)
+    set_header(mut r, "Content-Length", "0")
+    r
+}
+
+pub fn handle_delete_container(mut s: Store, req: Request, account: str, cname: str, now_ns: i64) -> HttpResponse fails { ApiError } {
+    let ai = match s.account_index(account) {
+        .Some(v) => v,
+        .None => fail err_container_not_found(),
+    }
+    let ci = match s.accounts[ai].container_index(cname) {
+        .Some(v) => v,
+        .None => fail err_container_not_found(),
+    }
+    let c = s.accounts[ai].containers[ci]
+    let cond = check_conditions(req, true, c.etag, c.last_modified_ns, false)
+    if cond == 412 {
+        fail err_condition()
+    }
+    let _ = try {
+        let _ = s.accounts[ai].containers.remove(ci)?
+    } catch {
+        std.NotFound { .. } => {},
+    }
+    response(202)
+}
+
+pub fn handle_set_container_metadata(mut s: Store, req: Request, account: str, cname: str, now_ns: i64) -> HttpResponse fails { ApiError } {
+    let ai = match s.account_index(account) {
+        .Some(v) => v,
+        .None => fail err_container_not_found(),
+    }
+    let ci = match s.accounts[ai].container_index(cname) {
+        .Some(v) => v,
+        .None => fail err_container_not_found(),
+    }
+    let c = s.accounts[ai].containers[ci]
+    let cond = check_conditions(req, true, c.etag, c.last_modified_ns, false)
+    if cond == 412 {
+        fail err_condition()
+    }
+    let metadata = parse_meta_headers(req)
+    let etag = s.next_etag()
+    s.accounts[ai].containers[ci].metadata = metadata
+    s.accounts[ai].containers[ci].etag = etag.clone()
+    s.accounts[ai].containers[ci].last_modified_ns = now_ns
+    let r = response(200)
+    add_common_write_headers(mut r, etag, now_ns)
+    r
+}
+
+pub fn handle_set_container_acl(mut s: Store, req: Request, account: str, cname: str, now_ns: i64) -> HttpResponse fails { ApiError } {
+    let ai = match s.account_index(account) {
+        .Some(v) => v,
+        .None => fail err_container_not_found(),
+    }
+    let ci = match s.accounts[ai].container_index(cname) {
+        .Some(v) => v,
+        .None => fail err_container_not_found(),
+    }
+    let etag = s.next_etag()
+    let public_access = header(req, "x-ms-blob-public-access")
+    if public_access.len() > 0 {
+        s.accounts[ai].containers[ci].public_access = public_access
+    }
+    s.accounts[ai].containers[ci].etag = etag.clone()
+    s.accounts[ai].containers[ci].last_modified_ns = now_ns
+    let r = response(200)
+    add_common_write_headers(mut r, etag, now_ns)
+    r
+}
+
+pub fn handle_get_container_acl(s: Store, req: Request, account: str, cname: str) -> HttpResponse fails { ApiError } {
+    let ai = match s.account_index(account) {
+        .Some(v) => v,
+        .None => fail err_container_not_found(),
+    }
+    let ci = match s.accounts[ai].container_index(cname) {
+        .Some(v) => v,
+        .None => fail err_container_not_found(),
+    }
+    let c = s.accounts[ai].containers[ci]
+    let body = std.bytes.Bytes.with_capacity(256)
+    let r = response(200)
+    add_container_properties_headers(mut r, c)
+    let xml = "<?xml version=\"1.0\" encoding=\"utf-8\"?><SignedIdentifiers />".clone()
+    return xml_response(200, xml)
+}
+
+pub fn handle_set_container_properties(mut s: Store, req: Request, account: str, cname: str, now_ns: i64) -> HttpResponse fails { ApiError } {
+    let ai = match s.account_index(account) {
+        .Some(v) => v,
+        .None => fail err_container_not_found(),
+    }
+    let ci = match s.accounts[ai].container_index(cname) {
+        .Some(v) => v,
+        .None => fail err_container_not_found(),
+    }
+    let etag = s.next_etag()
+    s.accounts[ai].containers[ci].etag = etag.clone()
+    s.accounts[ai].containers[ci].last_modified_ns = now_ns
+    let r = response(200)
+    add_common_write_headers(mut r, etag, now_ns)
+    r
+}
+
+pub fn push_tags_xml_inline(mut out: std.bytes.Bytes, tags: Vec<Meta>) {
+    out.push_str("<Tags><TagSet>")
+    for i in 0..tags.len() {
+        out.push_str("<Tag><Key>")
+        out.push_str(xml_escape(tags[i].name))
+        out.push_str("</Key><Value>")
+        out.push_str(xml_escape(tags[i].value))
+        out.push_str("</Value></Tag>")
+    }
+    out.push_str("</TagSet></Tags>")
+}
+
+pub fn push_blob_xml(mut out: std.bytes.Bytes, b: BlobRec, with_meta: bool, with_tags: bool) {
+    out.push_str("<Blob><Name>")
+    out.push_str(xml_escape(b.name))
+    out.push_str("</Name><Properties><Creation-Time>")
+    out.push_str(format_http_date(b.created_ns))
+    out.push_str("</Creation-Time><Last-Modified>")
+    out.push_str(format_http_date(b.last_modified_ns))
+    out.push_str("</Last-Modified><Etag>")
+    out.push_str(xml_escape(quote_etag(b.etag)))
+    out.push_str("</Etag><Content-Length>")
+    out.push_str(std.text.show(b.visible_len))
+    out.push_str("</Content-Length><Content-Type>")
+    let ct = if b.content_type.len() > 0 { b.content_type.clone() } else { "application/octet-stream".clone() }
+    out.push_str(xml_escape(ct))
+    out.push_str("</Content-Type>")
+    if b.content_encoding.len() > 0 {
+        out.push_str("<Content-Encoding>")
+        out.push_str(xml_escape(b.content_encoding))
+        out.push_str("</Content-Encoding>")
+    }
+    if b.content_language.len() > 0 {
+        out.push_str("<Content-Language>")
+        out.push_str(xml_escape(b.content_language))
+        out.push_str("</Content-Language>")
+    }
+    if b.content_disposition.len() > 0 {
+        out.push_str("<Content-Disposition>")
+        out.push_str(xml_escape(b.content_disposition))
+        out.push_str("</Content-Disposition>")
+    }
+    if b.cache_control.len() > 0 {
+        out.push_str("<Cache-Control>")
+        out.push_str(xml_escape(b.cache_control))
+        out.push_str("</Cache-Control>")
+    }
+    if b.content_md5.len() > 0 {
+        out.push_str("<Content-MD5>")
+        out.push_str(xml_escape(b.content_md5))
+        out.push_str("</Content-MD5>")
+    }
+    out.push_str("<BlobType>")
+    out.push_str(b.blob_type)
+    out.push_str("</BlobType><AccessTier>Hot</AccessTier><LeaseStatus>unlocked</LeaseStatus><LeaseState>available</LeaseState><ServerEncrypted>true</ServerEncrypted></Properties>")
+    if with_meta {
+        push_metadata_xml(mut out, b.metadata)
+    }
+    if with_tags {
+        push_tags_xml_inline(mut out, b.tags)
+    }
+    out.push_str("</Blob>")
+}
+
+pub fn handle_list_blobs(s: Store, req: Request, account: str, cname: str) -> HttpResponse fails { ApiError } {
+    let ai = match s.account_index(account) {
+        .Some(v) => v,
+        .None => fail err_container_not_found(),
+    }
+    let ci = match s.accounts[ai].container_index(cname) {
+        .Some(v) => v,
+        .None => fail err_container_not_found(),
+    }
+    let cont = s.accounts[ai].containers[ci]
+    let prefix = query_value(req, "prefix", "")
+    let delimiter = query_value(req, "delimiter", "")
+    let marker = query_value(req, "marker", "")
+    let max_results = parse_max_results(req, 5000)
+    let entry_names: Vec<str> = Vec.new()
+    let entry_idxs: Vec<u64> = Vec.new()
+    for bi in 0..cont.blobs.len() {
+        let b = cont.blobs[bi]
+        if !b.has_commit && !b.is_dir {
+            continue
+        }
+        if !b.name.starts_with(prefix) {
+            continue
+        }
+        if delimiter.len() > 0 && b.name.len() > prefix.len() {
+            let rest = b.name[prefix.len()..b.name.len()]
+            let found = try { rest.find(delimiter)? } catch { std.NotFound {} => std.u64.MAX }
+            if found != std.u64.MAX {
+                let cut = prefix.len() + found + delimiter.len()
+                let pfx = b.name[0..cut].clone()
+                let present = false
+                for k in 0..entry_names.len() {
+                    if entry_names[k] == pfx {
+                        present = true
+                    }
+                }
+                if !present {
+                    entry_names.push(pfx)
+                    entry_idxs.push(std.u64.MAX)
+                }
+                continue
+            }
+        }
+        entry_names.push(b.name.clone())
+        entry_idxs.push(bi)
+    }
+    // sort paired entries by name
+    let n = entry_names.len()
+    let i: u64 = 1
+    while i < n {
+        let j = i
+        while j > 0 && entry_names[j] < entry_names[j - 1] {
+            let ln = entry_names[j - 1].clone()
+            let rn = entry_names[j].clone()
+            entry_names[j - 1] = rn
+            entry_names[j] = ln
+            let li = entry_idxs[j - 1]
+            let ri = entry_idxs[j]
+            entry_idxs[j - 1] = ri
+            entry_idxs[j] = li
+            j -= 1
+        }
+        i += 1
+    }
+    let start_idx: u64 = 0
+    while start_idx < entry_names.len() {
+        if marker.len() == 0 || entry_names[start_idx] > marker {
+            break
+        }
+        start_idx += 1
+    }
+    let take = if entry_names.len() - start_idx > max_results { max_results } else { entry_names.len() - start_idx }
+    let end_idx = start_idx + take
+    let next = if end_idx < entry_names.len() && take > 0 { entry_names[end_idx - 1].clone() } else { "".clone() }
+    let out = std.bytes.Bytes.with_capacity(2048)
+    let host = header(req, "host")
+    let host_text = if host.len() > 0 { host } else { "127.0.0.1:10000".clone() }
+    out.push_str("<?xml version=\"1.0\" encoding=\"utf-8\"?>")
+    out.push_str("<EnumerationResults ServiceEndpoint=\"http://")
+    out.push_str(xml_escape(host_text))
+    out.push_byte('/')
+    out.push_str(xml_escape(account))
+    out.push_str("\" ContainerName=\"")
+    out.push_str(xml_escape(cname))
+    out.push_str("\"><Prefix>")
+    out.push_str(xml_escape(prefix))
+    out.push_str("</Prefix><Marker>")
+    out.push_str(xml_escape(marker))
+    out.push_str("</Marker><MaxResults>")
+    out.push_str(std.text.show(max_results))
+    out.push_str("</MaxResults>")
+    if delimiter.len() > 0 {
+        out.push_str("<Delimiter>")
+        out.push_str(xml_escape(delimiter))
+        out.push_str("</Delimiter>")
+    }
+    out.push_str("<Blobs>")
+    let with_meta = include_has(req, "metadata")
+    let with_tags = include_has(req, "tags")
+    for k in start_idx..end_idx {
+        let idx = entry_idxs[k]
+        if idx == std.u64.MAX {
+            out.push_str("<BlobPrefix><Name>")
+            out.push_str(xml_escape(entry_names[k]))
+            out.push_str("</Name></BlobPrefix>")
+        } else {
+            push_blob_xml(mut out, cont.blobs[idx], with_meta, with_tags)
+        }
+    }
+    out.push_str("</Blobs><NextMarker>")
+    out.push_str(xml_escape(next))
+    out.push_str("</NextMarker></EnumerationResults>")
+    xml_response(200, std.text.from_utf8_lossy(out.view_of()))
+}
+
+pub fn strip_slashes(s: str) -> str {
+    let a: u64 = 0
+    let b = s.len()
+    while a < b && s.byte(a) == '/' {
+        a += 1
+    }
+    while b > a && s.byte(b - 1) == '/' {
+        b -= 1
+    }
+    s[a..b].clone()
+}
+
+pub fn push_json_path_item(mut out: std.bytes.Bytes, b: BlobRec) {
+    out.push_str("{\"name\":")
+    std.json.push_str(mut out, b.name)
+    out.push_str(",\"isDirectory\":")
+    if b.is_dir { out.push_str("true") } else { out.push_str("false") }
+    out.push_str(",\"lastModified\":")
+    std.json.push_str(mut out, format_http_date(b.last_modified_ns))
+    out.push_str(",\"eTag\":")
+    std.json.push_str(mut out, quote_etag(b.etag))
+    out.push_str(",\"etag\":")
+    std.json.push_str(mut out, quote_etag(b.etag))
+    out.push_str(",\"contentLength\":")
+    out.push_str(std.text.show(b.visible_len))
+    out.push_str(",\"owner\":")
+    std.json.push_str(mut out, b.owner)
+    out.push_str(",\"group\":")
+    std.json.push_str(mut out, b.group)
+    out.push_str(",\"permissions\":")
+    std.json.push_str(mut out, b.permissions)
+    out.push_str(",\"creationTime\":")
+    std.json.push_str(mut out, format_http_date(b.created_ns))
+    out.push_byte('}')
+}
+
+pub fn handle_list_paths(s: Store, req: Request, account: str, cname: str) -> HttpResponse fails { ApiError } {
+    let ai = match s.account_index(account) {
+        .Some(v) => v,
+        .None => fail err_container_not_found(),
+    }
+    let ci = match s.accounts[ai].container_index(cname) {
+        .Some(v) => v,
+        .None => fail err_container_not_found(),
+    }
+    let cont = s.accounts[ai].containers[ci]
+    let directory = strip_slashes(query_value(req, "directory", ""))
+    let dir_prefix = if directory.len() > 0 { "${directory}/" } else { "".clone() }
+    let recursive = query_value(req, "recursive", "false") == "true"
+    let cont_token = query_value(req, "continuation", "")
+    let max_results = parse_max_results(req, 5000)
+    let names: Vec<str> = Vec.new()
+    let idxs: Vec<u64> = Vec.new()
+    for bi in 0..cont.blobs.len() {
+        let b = cont.blobs[bi]
+        if !b.has_commit && !b.is_dir {
+            continue
+        }
+        if !b.name.starts_with(dir_prefix) {
+            continue
+        }
+        if !recursive && directory.len() >= 0 {
+            let rest = b.name[dir_prefix.len()..b.name.len()]
+            let slash = try { rest.find("/")? } catch { std.NotFound {} => std.u64.MAX }
+            if slash != std.u64.MAX && slash + 1 <= rest.len() {
+                let full = b.name[0..dir_prefix.len() + slash].clone()
+                let present = false
+                for k in 0..names.len() {
+                    if names[k] == full {
+                        present = true
+                    }
+                }
+                if !present && full != directory {
+                    names.push(full)
+                    idxs.push(std.u64.MAX)
+                }
+                continue
+            }
+        }
+        if b.name == directory {
+            continue
+        }
+        names.push(b.name.clone())
+        idxs.push(bi)
+    }
+    let n = names.len()
+    let i: u64 = 1
+    while i < n {
+        let j = i
+        while j > 0 && names[j] < names[j - 1] {
+            let ln = names[j - 1].clone()
+            let rn = names[j].clone()
+            names[j - 1] = rn
+            names[j] = ln
+            let li = idxs[j - 1]
+            let ri = idxs[j]
+            idxs[j - 1] = ri
+            idxs[j] = li
+            j -= 1
+        }
+        i += 1
+    }
+    let start_idx: u64 = 0
+    while start_idx < names.len() {
+        if cont_token.len() == 0 || names[start_idx] > cont_token {
+            break
+        }
+        start_idx += 1
+    }
+    let take = if names.len() - start_idx > max_results { max_results } else { names.len() - start_idx }
+    let end_idx = start_idx + take
+    let next = if end_idx < names.len() && take > 0 { names[end_idx - 1].clone() } else { "".clone() }
+    let out = std.bytes.Bytes.with_capacity(1024)
+    out.push_str("{\"paths\":[")
+    let first = true
+    for k in start_idx..end_idx {
+        if !first {
+            out.push_byte(',')
+        }
+        first = false
+        let idx = idxs[k]
+        if idx == std.u64.MAX {
+            let nm = names[k].clone()
+            out.push_str("{\"name\":")
+            std.json.push_str(mut out, nm)
+            out.push_str(",\"isDirectory\":true,\"lastModified\":\"\",\"eTag\":\"\",\"etag\":\"\",\"contentLength\":0,\"owner\":\"$$superuser\",\"group\":\"$$superuser\",\"permissions\":\"rwxr-x---\"}")
+        } else {
+            push_json_path_item(mut out, cont.blobs[idx])
+        }
+    }
+    out.push_str("]}")
+    let r = json_response(200, std.text.from_utf8_lossy(out.view_of()))
+    if next.len() > 0 {
+        set_header(mut r, "x-ms-continuation", next)
+    }
+    r
+}
+
+pub fn vec_resize(mut v: Vec<u8>, n: u64) {
+    while v.len() < n {
+        v.push(0u8)
+    }
+    v.truncate(n)
+}
+
+pub struct BlockRef {
+    kind: u8,
+    id: str,
+}
+
+pub fn find_tag_text(xml: str, from: u64, tag: str) -> Option<(u64, u64)> {
+    let open = "<${tag}>"
+    let close = "</${tag}>"
+    let start_rel = try { xml[from..xml.len()].find(open)? } catch { std.NotFound {} => return .None }
+    let start = from + start_rel + open.len()
+    let end_rel = try { xml[start..xml.len()].find(close)? } catch { std.NotFound {} => return .None }
+    .Some((start, start + end_rel))
+}
+
+pub fn parse_tags_xml(xml: str) -> Vec<Meta> {
+    let out = Vec.new()
+    let pos: u64 = 0
+    while pos < xml.len() {
+        let tag_open = try { xml[pos..xml.len()].find("<Tag>")? } catch { std.NotFound {} => break }
+        let block_start = pos + tag_open
+        let block_end_rel = try { xml[block_start..xml.len()].find("</Tag>")? } catch { std.NotFound {} => break }
+        let block_end = block_start + block_end_rel + 6
+        let block = xml[block_start..block_end]
+        let key = match find_tag_text(block, 0, "Key") {
+            .Some((a, b)) => xml_unescape(block[a..b]),
+            .None => "".clone(),
+        }
+        let value = match find_tag_text(block, 0, "Value") {
+            .Some((a, b)) => xml_unescape(block[a..b]),
+            .None => "".clone(),
+        }
+        if key.len() > 0 {
+            out.push(Meta { name: key, value: value })
+        }
+        pos = block_end
+    }
+    out
+}
+
+pub fn parse_block_list_xml(xml: str) -> Vec<BlockRef> {
+    let out: Vec<BlockRef> = Vec.new()
+    let pos: u64 = 0
+    while pos < xml.len() {
+        let lt = try { xml[pos..xml.len()].find("<")? } catch { std.NotFound {} => break }
+        let s = pos + lt + 1
+        let gt_rel = try { xml[s..xml.len()].find(">")? } catch { std.NotFound {} => break }
+        let gt = s + gt_rel
+        let tag = xml[s..gt].trim().clone()
+        let kind: u8 = 99
+        if tag == "Latest" {
+            kind = 0
+        } else if tag == "Committed" {
+            kind = 1
+        } else if tag == "Uncommitted" {
+            kind = 2
+        }
+        if kind != 99 {
+            let close = "</${tag}>"
+            let end_rel = try { xml[gt + 1..xml.len()].find(close)? } catch { std.NotFound {} => break }
+            let val = xml_unescape(xml[gt + 1..gt + 1 + end_rel].trim().clone())
+            out.push(BlockRef { kind: kind, id: val })
+            pos = gt + 1 + end_rel + close.len()
+        } else {
+            pos = gt + 1
+        }
+    }
+    out
+}
+
+pub fn parse_tags_query_body(xml: str) -> Vec<Meta> {
+    parse_tags_xml(xml)
+}
+
+pub fn render_tags_xml(tags: Vec<Meta>) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("<?xml version=\"1.0\" encoding=\"utf-8\"?><Tags><TagSet>")
+    for i in 0..tags.len() {
+        out.push_str("<Tag><Key>")
+        out.push_str(xml_escape(tags[i].name))
+        out.push_str("</Key><Value>")
+        out.push_str(xml_escape(tags[i].value))
+        out.push_str("</Value></Tag>")
+    }
+    out.push_str("</TagSet></Tags>")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn apply_put_props(mut b: BlobRec, req: Request, is_new: bool) {
+    if header_exists(req, "x-ms-blob-content-type") {
+        b.content_type = header(req, "x-ms-blob-content-type")
+    } else if header_exists(req, "x-ms-content-type") {
+        b.content_type = header(req, "x-ms-content-type")
+    } else if header_exists(req, "content-type") {
+        let ct = header(req, "content-type")
+        if ct.len() > 0 {
+            b.content_type = ct
+        }
+    } else if is_new {
+        b.content_type = "application/octet-stream".clone()
+    }
+    if header_exists(req, "x-ms-blob-content-encoding") {
+        b.content_encoding = header(req, "x-ms-blob-content-encoding")
+    } else if header_exists(req, "x-ms-content-encoding") {
+        b.content_encoding = header(req, "x-ms-content-encoding")
+    }
+    if header_exists(req, "x-ms-blob-content-language") {
+        b.content_language = header(req, "x-ms-blob-content-language")
+    } else if header_exists(req, "x-ms-content-language") {
+        b.content_language = header(req, "x-ms-content-language")
+    }
+    if header_exists(req, "x-ms-blob-content-disposition") {
+        b.content_disposition = header(req, "x-ms-blob-content-disposition")
+    } else if header_exists(req, "x-ms-content-disposition") {
+        b.content_disposition = header(req, "x-ms-content-disposition")
+    }
+    if header_exists(req, "x-ms-blob-cache-control") {
+        b.cache_control = header(req, "x-ms-blob-cache-control")
+    } else if header_exists(req, "x-ms-cache-control") {
+        b.cache_control = header(req, "x-ms-cache-control")
+    }
+    if header_exists(req, "x-ms-blob-content-md5") {
+        b.content_md5 = header(req, "x-ms-blob-content-md5")
+    } else if header_exists(req, "x-ms-content-md5") {
+        b.content_md5 = header(req, "x-ms-content-md5")
+    } else if header_exists(req, "content-md5") {
+        b.content_md5 = header(req, "content-md5")
+    }
+}
+
+pub fn handle_put_blob(mut s: Store, req: Request, account: str, cname: str, bname: str, now_ns: i64) -> HttpResponse fails { ApiError } {
+    let ai = match s.account_index(account) {
+        .Some(v) => v,
+        .None => fail err_container_not_found(),
+    }
+    let ci = match s.accounts[ai].container_index(cname) {
+        .Some(v) => v,
+        .None => fail err_container_not_found(),
+    }
+    let found = s.accounts[ai].containers[ci].blob_index(bname)
+    let exists = match found {
+        .Some(bi) => s.accounts[ai].containers[ci].blobs[bi].has_commit || s.accounts[ai].containers[ci].blobs[bi].is_dir,
+        .None => false,
+    }
+    if exists && found is .Some(bi0) {
+        let old = s.accounts[ai].containers[ci].blobs[bi0]
+        if header(req, "if-none-match").trim() == "*" {
+            fail err_blob_exists()
+        }
+        let cond = check_conditions(req, true, old.etag, old.last_modified_ns, false)
+        if cond == 412 {
+            fail err_condition()
+        }
+    } else {
+        let cond = check_conditions(req, false, "", 0, false)
+        if cond == 412 {
+            fail err_condition()
+        }
+    }
+    let btype_hdr = header(req, "x-ms-blob-type")
+    let btype = if btype_hdr.len() > 0 { btype_hdr } else { "BlockBlob".clone() }
+    let body_data = req.body.clone()
+    if btype == "PageBlob" {
+        let len_hdr = header(req, "x-ms-blob-content-length")
+        if len_hdr.len() > 0 {
+            let n = try { std.num.parse_u64(len_hdr.trim())? } catch { std.Malformed { .. } => body_data.len(), std.Overflow {} => body_data.len() }
+            vec_resize(mut body_data, n)
+        }
+    }
+    let metadata = parse_meta_headers(req)
+    let tags = parse_tags_header(req)
+    let etag = s.next_etag()
+    let nb = new_blob(bname, now_ns)
+    nb.has_commit = true
+    nb.blob_type = btype
+    nb.data = body_data
+    nb.visible_len = nb.data.len()
+    nb.metadata = metadata
+    nb.tags = tags
+    nb.etag = etag.clone()
+    nb.last_modified_ns = now_ns
+    apply_put_props(mut nb, req, true)
+    match found {
+        .Some(bi) => {
+            let old_created = s.accounts[ai].containers[ci].blobs[bi].created_ns
+            nb.created_ns = old_created
+            s.accounts[ai].containers[ci].blobs[bi] = nb
+        },
+        .None => {
+            s.accounts[ai].containers[ci].blobs.push(nb)
+        },
+    }
+    let r = response(201)
+    add_common_write_headers(mut r, etag, now_ns)
+    r
+}
+
+pub fn parse_range_spec(spec: str, total: u64) -> Option<(u64, u64)> {
+    let t = spec.trim().clone()
+    if !t.starts_with("bytes=") {
+        return .None
+    }
+    let rest = t[6..t.len()].clone()
+    if rest.contains(",") {
+        return .None
+    }
+    let dash = try { rest.find("-")? } catch { std.NotFound {} => return .None }
+    let a = rest[0..dash].trim().clone()
+    let b = rest[dash + 1..rest.len()].trim().clone()
+    if total == 0 {
+        return .None
+    }
+    if a.len() == 0 {
+        let suffix = try { std.num.parse_u64(b)? } catch { std.Malformed { .. } => return .None, std.Overflow {} => return .None }
+        if suffix == 0 {
+            return .None
+        }
+        let take = if suffix > total { total } else { suffix }
+        return .Some((total - take, total - 1))
+    }
+    let start = try { std.num.parse_u64(a)? } catch { std.Malformed { .. } => return .None, std.Overflow {} => return .None }
+    if start >= total {
+        return .None
+    }
+    if b.len() == 0 {
+        return .Some((start, total - 1))
+    }
+    let end_raw = try { std.num.parse_u64(b)? } catch { std.Malformed { .. } => return .None, std.Overflow {} => return .None }
+    if end_raw < start {
+        return .None
+    }
+    let end = if end_raw >= total { total - 1 } else { end_raw }
+    .Some((start, end))
+}
+
+pub fn handle_get_blob(s: Store, req: Request, account: str, cname: str, bname: str, is_head: bool) -> HttpResponse fails { ApiError } {
+    let ai = match s.account_index(account) {
+        .Some(v) => v,
+        .None => fail err_blob_not_found(),
+    }
+    let ci = match s.accounts[ai].container_index(cname) {
+        .Some(v) => v,
+        .None => fail err_blob_not_found(),
+    }
+    let bi = match s.accounts[ai].containers[ci].blob_index(bname) {
+        .Some(v) => v,
+        .None => fail err_blob_not_found(),
+    }
+    let b = s.accounts[ai].containers[ci].blobs[bi]
+    if !b.has_commit && !b.is_dir {
+        fail err_blob_not_found()
+    }
+    let cond = check_conditions(req, true, b.etag, b.last_modified_ns, true)
+    if cond == 304 {
+        return render_not_modified(b.etag, b.last_modified_ns)
+    }
+    if cond == 412 {
+        fail err_condition()
+    }
+    let total = b.visible_len
+    if is_head {
+        let r = response(200)
+        add_blob_properties_headers(mut r, b)
+        set_header(mut r, "Content-Length", std.text.show(total))
+        return r
+    }
+    if b.is_dir {
+        let r = response(200)
+        add_blob_properties_headers(mut r, b)
+        set_header(mut r, "Content-Length", "0")
+        return r
+    }
+    let range_hdr = header(req, "x-ms-range")
+    let range_spec = if range_hdr.len() > 0 { range_hdr } else { header(req, "range") }
+    if range_spec.len() > 0 {
+        let parsed = parse_range_spec(range_spec, total)
+        if parsed is .None {
+            let er = render_error(err_invalid_range())
+            set_header(mut er, "Content-Range", "bytes */${total}")
+            return er
+        }
+        let (start, end) = parsed ?? (0, 0)
+        let take = end - start + 1
+        let out = Vec.with_capacity(take)
+        let i = start
+        while i <= end && i < b.data.len() {
+            out.push(b.data[i])
+            i += 1
+        }
+        let len = out.len()
+        let r = response(206)
+        r.body = out
+        add_blob_properties_headers(mut r, b)
+        set_header(mut r, "Content-Length", std.text.show(len))
+        set_header(mut r, "Content-Range", "bytes ${start}-${end}/${total}")
+        return r
+    }
+    let out = Vec.with_capacity(total)
+    let i: u64 = 0
+    while i < total && i < b.data.len() {
+        out.push(b.data[i])
+        i += 1
+    }
+    let len = out.len()
+    let r = response(200)
+    r.body = out
+    add_blob_properties_headers(mut r, b)
+    set_header(mut r, "Content-Length", std.text.show(len))
+    r
+}
+
+pub fn handle_delete_blob(mut s: Store, req: Request, account: str, cname: str, bname: str, now_ns: i64) -> HttpResponse fails { ApiError } {
+    let ai = match s.account_index(account) {
+        .Some(v) => v,
+        .None => fail err_container_not_found(),
+    }
+    let ci = match s.accounts[ai].container_index(cname) {
+        .Some(v) => v,
+        .None => fail err_container_not_found(),
+    }
+    let bi = match s.accounts[ai].containers[ci].blob_index(bname) {
+        .Some(v) => v,
+        .None => fail err_blob_not_found(),
+    }
+    let b = s.accounts[ai].containers[ci].blobs[bi]
+    if !b.has_commit && !b.is_dir {
+        fail err_blob_not_found()
+    }
+    let cond = check_conditions(req, true, b.etag, b.last_modified_ns, false)
+    if cond == 412 {
+        fail err_condition()
+    }
+    let is_dir = b.is_dir
+    if is_dir {
+        let prefix = "${bname}/"
+        let kept: Vec<BlobRec> = Vec.new()
+        let count = s.accounts[ai].containers[ci].blobs.len()
+        for idx in 0..count {
+            let nm = s.accounts[ai].containers[ci].blobs[idx].name.clone()
+            if nm == bname || nm.starts_with(prefix) {
+                continue
+            }
+            let one = s.accounts[ai].containers[ci].blobs[idx]
+            kept.push(copy_blob(one))
+        }
+        s.accounts[ai].containers[ci].blobs = kept
+    } else {
+        let _ = try {
+            let _ = s.accounts[ai].containers[ci].blobs.remove(bi)?
+        } catch {
+            std.NotFound { .. } => {},
+        }
+    }
+    let r = response(202)
+    add_header(mut r, "x-ms-delete-type-permanent", "true")
+    r
+}
+
+pub fn handle_set_blob_metadata(mut s: Store, req: Request, account: str, cname: str, bname: str, now_ns: i64) -> HttpResponse fails { ApiError } {
+    let ai = match s.account_index(account) {
+        .Some(v) => v,
+        .None => fail err_container_not_found(),
+    }
+    let ci = match s.accounts[ai].container_index(cname) {
+        .Some(v) => v,
+        .None => fail err_container_not_found(),
+    }
+    let bi = match s.accounts[ai].containers[ci].blob_index(bname) {
+        .Some(v) => v,
+        .None => fail err_blob_not_found(),
+    }
+    let b = s.accounts[ai].containers[ci].blobs[bi]
+    if !b.has_commit && !b.is_dir {
+        fail err_blob_not_found()
+    }
+    let cond = check_conditions(req, true, b.etag, b.last_modified_ns, false)
+    if cond == 412 {
+        fail err_condition()
+    }
+    let metadata = parse_meta_headers(req)
+    let etag = s.next_etag()
+    s.accounts[ai].containers[ci].blobs[bi].metadata = metadata
+    s.accounts[ai].containers[ci].blobs[bi].etag = etag.clone()
+    s.accounts[ai].containers[ci].blobs[bi].last_modified_ns = now_ns
+    let r = response(200)
+    add_common_write_headers(mut r, etag, now_ns)
+    r
+}
+
+pub fn handle_set_blob_properties(mut s: Store, req: Request, account: str, cname: str, bname: str, now_ns: i64) -> HttpResponse fails { ApiError } {
+    let ai = match s.account_index(account) {
+        .Some(v) => v,
+        .None => fail err_container_not_found(),
+    }
+    let ci = match s.accounts[ai].container_index(cname) {
+        .Some(v) => v,
+        .None => fail err_container_not_found(),
+    }
+    let bi = match s.accounts[ai].containers[ci].blob_index(bname) {
+        .Some(v) => v,
+        .None => fail err_blob_not_found(),
+    }
+    let b = s.accounts[ai].containers[ci].blobs[bi]
+    if !b.has_commit && !b.is_dir {
+        fail err_blob_not_found()
+    }
+    let cond = check_conditions(req, true, b.etag, b.last_modified_ns, false)
+    if cond == 412 {
+        fail err_condition()
+    }
+    if header_exists(req, "x-ms-blob-content-type") {
+        s.accounts[ai].containers[ci].blobs[bi].content_type = header(req, "x-ms-blob-content-type")
+    } else if header_exists(req, "x-ms-content-type") {
+        s.accounts[ai].containers[ci].blobs[bi].content_type = header(req, "x-ms-content-type")
+    }
+    if header_exists(req, "x-ms-blob-content-encoding") {
+        s.accounts[ai].containers[ci].blobs[bi].content_encoding = header(req, "x-ms-blob-content-encoding")
+    } else if header_exists(req, "x-ms-content-encoding") {
+        s.accounts[ai].containers[ci].blobs[bi].content_encoding = header(req, "x-ms-content-encoding")
+    }
+    if header_exists(req, "x-ms-blob-content-language") {
+        s.accounts[ai].containers[ci].blobs[bi].content_language = header(req, "x-ms-blob-content-language")
+    } else if header_exists(req, "x-ms-content-language") {
+        s.accounts[ai].containers[ci].blobs[bi].content_language = header(req, "x-ms-content-language")
+    }
+    if header_exists(req, "x-ms-blob-content-disposition") {
+        s.accounts[ai].containers[ci].blobs[bi].content_disposition = header(req, "x-ms-blob-content-disposition")
+    } else if header_exists(req, "x-ms-content-disposition") {
+        s.accounts[ai].containers[ci].blobs[bi].content_disposition = header(req, "x-ms-content-disposition")
+    }
+    if header_exists(req, "x-ms-blob-cache-control") {
+        s.accounts[ai].containers[ci].blobs[bi].cache_control = header(req, "x-ms-blob-cache-control")
+    } else if header_exists(req, "x-ms-cache-control") {
+        s.accounts[ai].containers[ci].blobs[bi].cache_control = header(req, "x-ms-cache-control")
+    }
+    if header_exists(req, "x-ms-blob-content-md5") {
+        s.accounts[ai].containers[ci].blobs[bi].content_md5 = header(req, "x-ms-blob-content-md5")
+    } else if header_exists(req, "x-ms-content-md5") {
+        s.accounts[ai].containers[ci].blobs[bi].content_md5 = header(req, "x-ms-content-md5")
+    }
+    let etag = s.next_etag()
+    s.accounts[ai].containers[ci].blobs[bi].etag = etag.clone()
+    s.accounts[ai].containers[ci].blobs[bi].last_modified_ns = now_ns
+    let r = response(200)
+    add_common_write_headers(mut r, etag, now_ns)
+    r
+}
+
+pub fn handle_get_blob_tags(s: Store, req: Request, account: str, cname: str, bname: str) -> HttpResponse fails { ApiError } {
+    let ai = match s.account_index(account) {
+        .Some(v) => v,
+        .None => fail err_blob_not_found(),
+    }
+    let ci = match s.accounts[ai].container_index(cname) {
+        .Some(v) => v,
+        .None => fail err_blob_not_found(),
+    }
+    let bi = match s.accounts[ai].containers[ci].blob_index(bname) {
+        .Some(v) => v,
+        .None => fail err_blob_not_found(),
+    }
+    let b = s.accounts[ai].containers[ci].blobs[bi]
+    if !b.has_commit && !b.is_dir {
+        fail err_blob_not_found()
+    }
+    xml_response(200, render_tags_xml(b.tags))
+}
+
+pub fn handle_set_blob_tags(mut s: Store, req: Request, account: str, cname: str, bname: str, now_ns: i64) -> HttpResponse fails { ApiError } {
+    let ai = match s.account_index(account) {
+        .Some(v) => v,
+        .None => fail err_container_not_found(),
+    }
+    let ci = match s.accounts[ai].container_index(cname) {
+        .Some(v) => v,
+        .None => fail err_container_not_found(),
+    }
+    let bi = match s.accounts[ai].containers[ci].blob_index(bname) {
+        .Some(v) => v,
+        .None => fail err_blob_not_found(),
+    }
+    let b = s.accounts[ai].containers[ci].blobs[bi]
+    if !b.has_commit && !b.is_dir {
+        fail err_blob_not_found()
+    }
+    let cond = check_conditions(req, true, b.etag, b.last_modified_ns, false)
+    if cond == 412 {
+        fail err_condition()
+    }
+    let xml = std.text.from_utf8_lossy(req.body)
+    let tags = parse_tags_xml(xml)
+    let etag = s.next_etag()
+    s.accounts[ai].containers[ci].blobs[bi].tags = tags
+    s.accounts[ai].containers[ci].blobs[bi].etag = etag
+    s.accounts[ai].containers[ci].blobs[bi].last_modified_ns = now_ns
+    let r = response(204)
+    r
+}
+
+pub fn find_staged_idx(staged: Vec<StagedBlock>, id: str) -> Option<u64> {
+    for i in 0..staged.len() {
+        if staged[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn find_committed_idx(parts: Vec<BlockPart>, id: str) -> Option<u64> {
+    for i in 0..parts.len() {
+        if parts[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn handle_stage_block(mut s: Store, req: Request, account: str, cname: str, bname: str, now_ns: i64) -> HttpResponse fails { ApiError } {
+    let ai = match s.account_index(account) {
+        .Some(v) => v,
+        .None => fail err_container_not_found(),
+    }
+    let ci = match s.accounts[ai].container_index(cname) {
+        .Some(v) => v,
+        .None => fail err_container_not_found(),
+    }
+    let block_id = query_value(req, "blockid", "")
+    if block_id.len() == 0 {
+        fail err_bad_request("The blockid query parameter is required.")
+    }
+    let bi = match s.accounts[ai].containers[ci].blob_index(bname) {
+        .Some(v) => v,
+        .None => {
+            let nb = new_blob(bname, now_ns)
+            s.accounts[ai].containers[ci].blobs.push(nb)
+            s.accounts[ai].containers[ci].blobs.len() - 1
+        },
+    }
+    let data = req.body.clone()
+    match find_staged_idx(s.accounts[ai].containers[ci].blobs[bi].staged, block_id) {
+        .Some(si) => {
+            s.accounts[ai].containers[ci].blobs[bi].staged[si].data = data
+        },
+        .None => {
+            s.accounts[ai].containers[ci].blobs[bi].staged.push(StagedBlock { id: block_id, data: data })
+        },
+    }
+    let r = response(201)
+    add_header(mut r, "x-ms-request-server-encrypted", "true")
+    r
+}
+
+pub fn handle_commit_block_list(mut s: Store, req: Request, account: str, cname: str, bname: str, now_ns: i64) -> HttpResponse fails { ApiError } {
+    let ai = match s.account_index(account) {
+        .Some(v) => v,
+        .None => fail err_container_not_found(),
+    }
+    let ci = match s.accounts[ai].container_index(cname) {
+        .Some(v) => v,
+        .None => fail err_container_not_found(),
+    }
+    let bi = match s.accounts[ai].containers[ci].blob_index(bname) {
+        .Some(v) => v,
+        .None => fail err_blob_not_found(),
+    }
+    let exists = s.accounts[ai].containers[ci].blobs[bi].has_commit || s.accounts[ai].containers[ci].blobs[bi].is_dir
+    if exists {
+        let old = s.accounts[ai].containers[ci].blobs[bi]
+        if header(req, "if-none-match").trim() == "*" {
+            fail err_blob_exists()
+        }
+        let cond = check_conditions(req, true, old.etag, old.last_modified_ns, false)
+        if cond == 412 {
+            fail err_condition()
+        }
+    } else {
+        let cond = check_conditions(req, false, "", 0, false)
+        if cond == 412 {
+            fail err_condition()
+        }
+    }
+    let xml = std.text.from_utf8_lossy(req.body)
+    let refs = parse_block_list_xml(xml)
+    let old = s.accounts[ai].containers[ci].blobs[bi]
+    let new_parts: Vec<BlockPart> = Vec.new()
+    let all = std.bytes.Bytes.with_capacity(1024)
+    for ri in 0..refs.len() {
+        let rf = refs[ri]
+        let resolved: Option<Vec<u8>> = if rf.kind == 1 {
+            match find_committed_idx(old.committed_parts, rf.id) {
+                .Some(pi) => .Some(old.committed_parts[pi].data.clone()),
+                .None => .None,
+            }
+        } else if rf.kind == 2 {
+            match find_staged_idx(old.staged, rf.id) {
+                .Some(si) => .Some(old.staged[si].data.clone()),
+                .None => .None,
+            }
+        } else {
+            match find_staged_idx(old.staged, rf.id) {
+                .Some(si) => .Some(old.staged[si].data.clone()),
+                .None => match find_committed_idx(old.committed_parts, rf.id) {
+                    .Some(pi) => .Some(old.committed_parts[pi].data.clone()),
+                    .None => .None,
+                },
+            }
+        }
+        match resolved {
+            .Some(d) => {
+                all.push_bytes(d)
+                new_parts.push(BlockPart { id: rf.id.clone(), data: d })
+            },
+            .None => fail err_invalid_block_list(),
+        }
+    }
+    let new_data = all.into_vec()
+    let etag = s.next_etag()
+    let old_created = s.accounts[ai].containers[ci].blobs[bi].created_ns
+    let nb = new_blob(bname, now_ns)
+    nb.created_ns = if exists { old_created } else { now_ns }
+    nb.has_commit = true
+    nb.blob_type = "BlockBlob".clone()
+    nb.data = new_data
+    nb.visible_len = nb.data.len()
+    nb.metadata = parse_meta_headers(req)
+    nb.tags = parse_tags_header(req)
+    nb.committed_parts = new_parts
+    nb.staged = Vec.new()
+    nb.etag = etag.clone()
+    nb.last_modified_ns = now_ns
+    apply_put_props(mut nb, req, !exists)
+    s.accounts[ai].containers[ci].blobs[bi] = nb
+    let r = response(201)
+    add_common_write_headers(mut r, etag, now_ns)
+    r
+}
+
+pub fn handle_get_block_list(s: Store, req: Request, account: str, cname: str, bname: str) -> HttpResponse fails { ApiError } {
+    let ai = match s.account_index(account) {
+        .Some(v) => v,
+        .None => fail err_container_not_found(),
+    }
+    let ci = match s.accounts[ai].container_index(cname) {
+        .Some(v) => v,
+        .None => fail err_container_not_found(),
+    }
+    let bi = match s.accounts[ai].containers[ci].blob_index(bname) {
+        .Some(v) => v,
+        .None => fail err_blob_not_found(),
+    }
+    let b = s.accounts[ai].containers[ci].blobs[bi]
+    if !b.has_commit && !b.is_dir {
+        fail err_blob_not_found()
+    }
+    let kind = query_value(req, "blocklisttype", "committed")
+    let show_committed = kind == "committed" || kind == "all"
+    let show_uncommitted = kind == "uncommitted" || kind == "all"
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("<?xml version=\"1.0\" encoding=\"utf-8\"?><BlockList>")
+    if show_committed {
+        out.push_str("<CommittedBlocks>")
+        for i in 0..b.committed_parts.len() {
+            out.push_str("<Block><Name>")
+            out.push_str(xml_escape(b.committed_parts[i].id))
+            out.push_str("</Name><Size>")
+            out.push_str(std.text.show(b.committed_parts[i].data.len()))
+            out.push_str("</Size></Block>")
+        }
+        out.push_str("</CommittedBlocks>")
+    }
+    if show_uncommitted {
+        out.push_str("<UncommittedBlocks>")
+        for i in 0..b.staged.len() {
+            out.push_str("<Block><Name>")
+            out.push_str(xml_escape(b.staged[i].id))
+            out.push_str("</Name><Size>")
+            out.push_str(std.text.show(b.staged[i].data.len()))
+            out.push_str("</Size></Block>")
+        }
+        out.push_str("</UncommittedBlocks>")
+    }
+    out.push_str("</BlockList>")
+    xml_response(200, std.text.from_utf8_lossy(out.view_of()))
+}
+
+pub fn handle_append_block(mut s: Store, req: Request, account: str, cname: str, bname: str, now_ns: i64) -> HttpResponse fails { ApiError } {
+    let ai = match s.account_index(account) {
+        .Some(v) => v,
+        .None => fail err_container_not_found(),
+    }
+    let ci = match s.accounts[ai].container_index(cname) {
+        .Some(v) => v,
+        .None => fail err_container_not_found(),
+    }
+    let bi = match s.accounts[ai].containers[ci].blob_index(bname) {
+        .Some(v) => v,
+        .None => fail err_blob_not_found(),
+    }
+    let b = s.accounts[ai].containers[ci].blobs[bi]
+    if !b.has_commit && !b.is_dir {
+        fail err_blob_not_found()
+    }
+    let cond = check_conditions(req, true, b.etag, b.last_modified_ns, false)
+    if cond == 412 {
+        fail err_condition()
+    }
+    let append_pos_hdr = header(req, "x-ms-blob-condition-appendpos")
+    if append_pos_hdr.len() > 0 {
+        let want = try { std.num.parse_u64(append_pos_hdr.trim())? } catch { std.Malformed { .. } => 0, std.Overflow {} => 0 }
+        if b.data.len() != want {
+            fail api_error(412, "AppendPositionConditionNotMet", "The append position condition specified was not met.")
+        }
+    }
+    let max_size_hdr = header(req, "x-ms-blob-condition-maxsize")
+    if max_size_hdr.len() > 0 {
+        let cap = try { std.num.parse_u64(max_size_hdr.trim())? } catch { std.Malformed { .. } => 0, std.Overflow {} => 0 }
+        if b.data.len() + req.body.len() > cap {
+            fail api_error(412, "MaxBlobSizeConditionNotMet", "The maximum blob size condition specified was not met.")
+        }
+    }
+    for i in 0..req.body.len() {
+        s.accounts[ai].containers[ci].blobs[bi].data.push(req.body[i])
+    }
+    let new_len = s.accounts[ai].containers[ci].blobs[bi].data.len()
+    let etag = s.next_etag()
+    s.accounts[ai].containers[ci].blobs[bi].visible_len = new_len
+    s.accounts[ai].containers[ci].blobs[bi].etag = etag.clone()
+    s.accounts[ai].containers[ci].blobs[bi].last_modified_ns = now_ns
+    let r = response(201)
+    add_common_write_headers(mut r, etag, now_ns)
+    add_header(mut r, "x-ms-blob-committed-block-count", "1")
+    r
+}
+
+pub fn handle_upload_pages(mut s: Store, req: Request, account: str, cname: str, bname: str, now_ns: i64) -> HttpResponse fails { ApiError } {
+    let ai = match s.account_index(account) {
+        .Some(v) => v,
+        .None => fail err_container_not_found(),
+    }
+    let ci = match s.accounts[ai].container_index(cname) {
+        .Some(v) => v,
+        .None => fail err_container_not_found(),
+    }
+    let bi = match s.accounts[ai].containers[ci].blob_index(bname) {
+        .Some(v) => v,
+        .None => fail err_blob_not_found(),
+    }
+    let b = s.accounts[ai].containers[ci].blobs[bi]
+    if !b.has_commit && !b.is_dir {
+        fail err_blob_not_found()
+    }
+    let cond = check_conditions(req, true, b.etag, b.last_modified_ns, false)
+    if cond == 412 {
+        fail err_condition()
+    }
+    let rng = header(req, "x-ms-range")
+    let range_opt = parse_range_spec(rng, 4_294_967_295u64)
+    let (start, end) = match range_opt {
+        .Some(v) => v,
+        .None => fail err_invalid_range(),
+    }
+    let mode = header(req, "x-ms-page-write")
+    let need = end + 1
+    let cur_len = s.accounts[ai].containers[ci].blobs[bi].data.len()
+    if need > cur_len {
+        let v = s.accounts[ai].containers[ci].blobs[bi].data.clone()
+        vec_resize(mut v, need)
+        s.accounts[ai].containers[ci].blobs[bi].data = v
+    }
+    if mode == "clear" {
+        let i = start
+        while i <= end {
+            s.accounts[ai].containers[ci].blobs[bi].data[i] = 0u8
+            i += 1
+        }
+    } else {
+        let count = end - start + 1
+        let n = if req.body.len() < count { req.body.len() } else { count }
+        let i: u64 = 0
+        while i < n {
+            s.accounts[ai].containers[ci].blobs[bi].data[start + i] = req.body[i]
+            i += 1
+        }
+    }
+    let new_len = s.accounts[ai].containers[ci].blobs[bi].data.len()
+    let etag = s.next_etag()
+    s.accounts[ai].containers[ci].blobs[bi].visible_len = new_len
+    s.accounts[ai].containers[ci].blobs[bi].etag = etag.clone()
+    s.accounts[ai].containers[ci].blobs[bi].last_modified_ns = now_ns
+    let r = response(201)
+    add_common_write_headers(mut r, etag, now_ns)
+    add_header(mut r, "x-ms-blob-sequence-number", "0")
+    r
+}
+
+pub fn default_owner() -> str {
+    "$$superuser".clone()
+}
+
+pub fn default_acl(dir: bool) -> str {
+    if dir { "user::rwx,group::r-x,other::---".clone() } else { "user::rw-,group::r--,other::---".clone() }
+}
+
+pub fn default_permissions(dir: bool) -> str {
+    if dir { "0777".clone() } else { "0666".clone() }
+}
+
+pub fn ensure_parent_dirs(mut s: Store, ai: u64, ci: u64, path: str, now_ns: i64) {
+    let p = strip_slashes(path)
+    let i: u64 = 0
+    while i < p.len() {
+        let slash_rel = try { p[i..p.len()].find("/")? } catch { std.NotFound {} => break }
+        let cut = i + slash_rel
+        let parent = p[0..cut].clone()
+        if s.accounts[ai].containers[ci].blob_index(parent) is .None {
+            let etag = s.next_etag()
+            let nb = new_blob(parent, now_ns)
+            nb.has_commit = true
+            nb.is_dir = true
+            nb.blob_type = "BlockBlob".clone()
+            nb.etag = etag
+            nb.owner = default_owner()
+            nb.group = default_owner()
+            nb.permissions = default_permissions(true)
+            nb.acl = default_acl(true)
+            s.accounts[ai].containers[ci].blobs.push(nb)
+        }
+        i = cut + 1
+    }
+}
+
+pub fn handle_create_path(mut s: Store, req: Request, account: str, cname: str, path: str, now_ns: i64) -> HttpResponse fails { ApiError } {
+    let ai = match s.account_index(account) {
+        .Some(v) => v,
+        .None => fail err_container_not_found(),
+    }
+    let ci = match s.accounts[ai].container_index(cname) {
+        .Some(v) => v,
+        .None => fail err_container_not_found(),
+    }
+    let p = strip_slashes(path)
+    ensure_parent_dirs(mut s, ai, ci, p, now_ns)
+    let resource = query_value(req, "resource", "file")
+    let is_dir = resource == "directory"
+    let found = s.accounts[ai].containers[ci].blob_index(p)
+    let exists = match found {
+        .Some(bi) => s.accounts[ai].containers[ci].blobs[bi].has_commit || s.accounts[ai].containers[ci].blobs[bi].is_dir,
+        .None => false,
+    }
+    if exists {
+        if header(req, "if-none-match").trim() == "*" {
+            fail err_path_exists()
+        }
+        if found is .Some(bi0) {
+            let old = s.accounts[ai].containers[ci].blobs[bi0]
+            let cond = check_conditions(req, true, old.etag, old.last_modified_ns, false)
+            if cond == 412 {
+                fail err_condition()
+            }
+        }
+    } else {
+        let cond = check_conditions(req, false, "", 0, false)
+        if cond == 412 {
+            fail err_condition()
+        }
+    }
+    let metadata = parse_meta_headers(req)
+    let props = parse_properties_header(req)
+    let mlist = metadata
+    for i in 0..props.len() {
+        meta_set(mut mlist, props[i].name.clone(), props[i].value.clone())
+    }
+    let etag = s.next_etag()
+    let nb = new_blob(p, now_ns)
+    nb.has_commit = true
+    nb.is_dir = is_dir
+    nb.blob_type = if is_dir { "BlockBlob".clone() } else { "AppendBlob".clone() }
+    nb.metadata = mlist
+    nb.etag = etag.clone()
+    nb.last_modified_ns = now_ns
+    nb.owner = if header(req, "x-ms-owner").len() > 0 { header(req, "x-ms-owner") } else { default_owner() }
+    nb.group = if header(req, "x-ms-group").len() > 0 { header(req, "x-ms-group") } else { default_owner() }
+    nb.permissions = if header(req, "x-ms-permissions").len() > 0 { header(req, "x-ms-permissions") } else { default_permissions(is_dir) }
+    nb.acl = if header(req, "x-ms-acl").len() > 0 { header(req, "x-ms-acl") } else { default_acl(is_dir) }
+    apply_put_props(mut nb, req, true)
+    match found {
+        .Some(bi) => {
+            let old_created = s.accounts[ai].containers[ci].blobs[bi].created_ns
+            nb.created_ns = old_created
+            s.accounts[ai].containers[ci].blobs[bi] = nb
+        },
+        .None => {
+            s.accounts[ai].containers[ci].blobs.push(nb)
+        },
+    }
+    let r = response(201)
+    add_common_write_headers(mut r, etag, now_ns)
+    r
+}
+
+pub fn handle_append_data(mut s: Store, req: Request, account: str, cname: str, path: str, now_ns: i64) -> HttpResponse fails { ApiError } {
+    let ai = match s.account_index(account) {
+        .Some(v) => v,
+        .None => fail err_container_not_found(),
+    }
+    let ci = match s.accounts[ai].container_index(cname) {
+        .Some(v) => v,
+        .None => fail err_container_not_found(),
+    }
+    let p = strip_slashes(path)
+    let bi_opt = s.accounts[ai].containers[ci].blob_index(p)
+    if bi_opt is .None {
+        ensure_parent_dirs(mut s, ai, ci, p, now_ns)
+    }
+    let bi: u64 = match bi_opt {
+        .Some(v) => v,
+        .None => {
+            let etag = s.next_etag()
+            let nb = new_blob(p, now_ns)
+            nb.has_commit = false
+            nb.blob_type = "AppendBlob".clone()
+            nb.etag = etag
+            nb.owner = default_owner()
+            nb.group = default_owner()
+            nb.permissions = default_permissions(false)
+            nb.acl = default_acl(false)
+            s.accounts[ai].containers[ci].blobs.push(nb)
+            s.accounts[ai].containers[ci].blobs.len() - 1
+        },
+    }
+    let b = s.accounts[ai].containers[ci].blobs[bi]
+    if b.is_dir {
+        fail err_bad_request("Cannot append data to a directory.")
+    }
+    let exists_now = b.has_commit || b.is_dir
+    let cond = check_conditions(req, exists_now, b.etag, b.last_modified_ns, false)
+    if cond == 412 {
+        fail err_condition()
+    }
+    let pos_raw = query_value(req, "position", "")
+    let position = if pos_raw.len() > 0 {
+        try { std.num.parse_u64(pos_raw.trim())? } catch {
+            std.Malformed { .. } => fail err_bad_request("Invalid position."),
+            std.Overflow {} => fail err_bad_request("Invalid position."),
+        }
+    } else {
+        s.accounts[ai].containers[ci].blobs[bi].data.len()
+    }
+    let cur_len = s.accounts[ai].containers[ci].blobs[bi].data.len()
+    let need = position + req.body.len()
+    if need > cur_len {
+        let v = s.accounts[ai].containers[ci].blobs[bi].data.clone()
+        vec_resize(mut v, need)
+        s.accounts[ai].containers[ci].blobs[bi].data = v
+    }
+    for i in 0..req.body.len() {
+        s.accounts[ai].containers[ci].blobs[bi].data[position + i] = req.body[i]
+    }
+    let flush_q = query_value(req, "flush", "false")
+    if flush_q == "true" {
+        s.accounts[ai].containers[ci].blobs[bi].visible_len = need
+    }
+    let etag = s.accounts[ai].containers[ci].blobs[bi].etag.clone()
+    let lm = s.accounts[ai].containers[ci].blobs[bi].last_modified_ns
+    let r = response(202)
+    add_header(mut r, "ETag", quote_etag(etag))
+    add_header(mut r, "Last-Modified", format_http_date(lm))
+    add_header(mut r, "x-ms-request-server-encrypted", "true")
+    r
+}
+
+pub fn handle_flush_data(mut s: Store, req: Request, account: str, cname: str, path: str, now_ns: i64) -> HttpResponse fails { ApiError } {
+    let ai = match s.account_index(account) {
+        .Some(v) => v,
+        .None => fail err_container_not_found(),
+    }
+    let ci = match s.accounts[ai].container_index(cname) {
+        .Some(v) => v,
+        .None => fail err_container_not_found(),
+    }
+    let p = strip_slashes(path)
+    let bi = match s.accounts[ai].containers[ci].blob_index(p) {
+        .Some(v) => v,
+        .None => fail err_path_not_found(),
+    }
+    let b = s.accounts[ai].containers[ci].blobs[bi]
+    let exists_now = b.has_commit || b.is_dir
+    let cond = check_conditions(req, exists_now, b.etag, b.last_modified_ns, false)
+    if cond == 412 {
+        fail err_condition()
+    }
+    let pos_raw = query_value(req, "position", "")
+    let position = if pos_raw.len() > 0 {
+        try { std.num.parse_u64(pos_raw.trim())? } catch {
+            std.Malformed { .. } => fail err_bad_request("Invalid position."),
+            std.Overflow {} => fail err_bad_request("Invalid position."),
+        }
+    } else {
+        b.visible_len
+    }
+    let retain = query_value(req, "retainUncommittedData", "false") == "true"
+    let cur_len = s.accounts[ai].containers[ci].blobs[bi].data.len()
+    if position > cur_len {
+        let v = s.accounts[ai].containers[ci].blobs[bi].data.clone()
+        vec_resize(mut v, position)
+        s.accounts[ai].containers[ci].blobs[bi].data = v
+    }
+    s.accounts[ai].containers[ci].blobs[bi].visible_len = position
+    if !retain {
+        let v = s.accounts[ai].containers[ci].blobs[bi].data.clone()
+        v.truncate(position)
+        s.accounts[ai].containers[ci].blobs[bi].data = v
+    }
+    let nb = copy_blob(s.accounts[ai].containers[ci].blobs[bi])
+    apply_put_props(mut nb, req, false)
+    let etag = s.next_etag()
+    nb.has_commit = true
+    nb.etag = etag.clone()
+    nb.last_modified_ns = now_ns
+    s.accounts[ai].containers[ci].blobs[bi] = nb
+    let r = response(200)
+    add_common_write_headers(mut r, etag, now_ns)
+    r
+}
+
+pub fn handle_rename_path(mut s: Store, req: Request, account: str, cname: str, dest_path: str, now_ns: i64) -> HttpResponse fails { ApiError } {
+    let ai = match s.account_index(account) {
+        .Some(v) => v,
+        .None => fail err_container_not_found(),
+    }
+    let ci = match s.accounts[ai].container_index(cname) {
+        .Some(v) => v,
+        .None => fail err_container_not_found(),
+    }
+    let raw_src = header(req, "x-ms-rename-source")
+    if raw_src.len() == 0 {
+        fail err_bad_request("Missing x-ms-rename-source header.")
+    }
+    let src_segs = path_segments(raw_src)
+    if src_segs.len() < 2 {
+        fail err_bad_request("Invalid rename source.")
+    }
+    let src_fs = src_segs[0].clone()
+    let src_path = strip_slashes(join_path_segments(src_segs, 1))
+    let s_ci = match s.accounts[ai].container_index(src_fs) {
+        .Some(v) => v,
+        .None => fail err_path_not_found(),
+    }
+    let dst = strip_slashes(dest_path)
+    ensure_parent_dirs(mut s, ai, ci, dst, now_ns)
+    let s_bi_opt = s.accounts[ai].containers[s_ci].blob_index(src_path)
+    let s_bi = match s_bi_opt {
+        .Some(v) => v,
+        .None => fail err_path_not_found(),
+    }
+    let src_blob = s.accounts[ai].containers[s_ci].blobs[s_bi]
+    if !src_blob.has_commit && !src_blob.is_dir {
+        fail err_path_not_found()
+    }
+    let cond = check_conditions(req, true, src_blob.etag, src_blob.last_modified_ns, false)
+    if cond == 412 {
+        fail err_condition()
+    }
+    let is_dir = src_blob.is_dir
+    let src_prefix = "${src_path}/"
+    // Collect the source objects, removing them from the source container.
+    let moved: Vec<BlobRec> = Vec.new()
+    let count = s.accounts[ai].containers[s_ci].blobs.len()
+    let i: u64 = count
+    while i > 0 {
+        i -= 1
+        let nm = s.accounts[ai].containers[s_ci].blobs[i].name.clone()
+        let match_src = if is_dir { nm == src_path || nm.starts_with(src_prefix) } else { nm == src_path }
+        if match_src {
+            let removed = try {
+                s.accounts[ai].containers[s_ci].blobs.remove(i)?
+            } catch {
+                std.NotFound { .. } => new_blob("", now_ns),
+            }
+            moved.push(removed)
+        }
+    }
+    // Move to destination filesystem (usually the same).
+    if s_ci != ci {
+        // ensure destination exists
+    }
+    let d_ci = ci
+    let d_count = s.accounts[ai].containers[d_ci].blobs.len()
+    let j: u64 = d_count
+    let d_prefix = "${dst}/"
+    while j > 0 {
+        j -= 1
+        let nm = s.accounts[ai].containers[d_ci].blobs[j].name.clone()
+        if nm == dst || nm.starts_with(d_prefix) {
+            let _ = try {
+                let _ = s.accounts[ai].containers[d_ci].blobs.remove(j)?
+            } catch {
+                std.NotFound { .. } => {},
+            }
+        }
+    }
+    let etag = s.next_etag()
+    let first_len = moved.len()
+    for k in 0..moved.len() {
+        let mb = copy_blob(moved[k])
+        let old_nm = mb.name.clone()
+        if old_nm == src_path {
+            mb.name = dst.clone()
+        } else {
+            let suffix = old_nm[src_path.len()..old_nm.len()].clone()
+            mb.name = "${dst}${suffix}"
+        }
+        mb.etag = etag.clone()
+        mb.last_modified_ns = now_ns
+        s.accounts[ai].containers[d_ci].blobs.push(mb)
+    }
+    if first_len == 0 {
+        fail err_path_not_found()
+    }
+    let r = response(201)
+    add_common_write_headers(mut r, etag, now_ns)
+    r
+}
+
+pub fn handle_set_acl(mut s: Store, req: Request, account: str, cname: str, path: str, now_ns: i64) -> HttpResponse fails { ApiError } {
+    let ai = match s.account_index(account) {
+        .Some(v) => v,
+        .None => fail err_container_not_found(),
+    }
+    let ci = match s.accounts[ai].container_index(cname) {
+        .Some(v) => v,
+        .None => fail err_container_not_found(),
+    }
+    let p = strip_slashes(path)
+    let bi = match s.accounts[ai].containers[ci].blob_index(p) {
+        .Some(v) => v,
+        .None => fail err_path_not_found(),
+    }
+    let b = s.accounts[ai].containers[ci].blobs[bi]
+    if !b.has_commit && !b.is_dir {
+        fail err_path_not_found()
+    }
+    let cond = check_conditions(req, true, b.etag, b.last_modified_ns, false)
+    if cond == 412 {
+        fail err_condition()
+    }
+    if header_exists(req, "x-ms-owner") {
+        s.accounts[ai].containers[ci].blobs[bi].owner = header(req, "x-ms-owner")
+    }
+    if header_exists(req, "x-ms-group") {
+        s.accounts[ai].containers[ci].blobs[bi].group = header(req, "x-ms-group")
+    }
+    if header_exists(req, "x-ms-permissions") {
+        s.accounts[ai].containers[ci].blobs[bi].permissions = header(req, "x-ms-permissions")
+    }
+    if header_exists(req, "x-ms-acl") {
+        s.accounts[ai].containers[ci].blobs[bi].acl = header(req, "x-ms-acl")
+    }
+    let etag = s.next_etag()
+    s.accounts[ai].containers[ci].blobs[bi].etag = etag.clone()
+    s.accounts[ai].containers[ci].blobs[bi].last_modified_ns = now_ns
+    let r = response(200)
+    add_common_write_headers(mut r, etag, now_ns)
+    let changed = s.accounts[ai].containers[ci].blobs[bi]
+    add_acl_headers(mut r, changed)
+    r
+}
+
+pub fn handle_set_acl_recursive(mut s: Store, req: Request, account: str, cname: str, path: str, now_ns: i64) -> HttpResponse fails { ApiError } {
+    let ai = match s.account_index(account) {
+        .Some(v) => v,
+        .None => fail err_container_not_found(),
+    }
+    let ci = match s.accounts[ai].container_index(cname) {
+        .Some(v) => v,
+        .None => fail err_container_not_found(),
+    }
+    let p = strip_slashes(path)
+    let mode = query_value(req, "mode", "set")
+    let new_acl = header(req, "x-ms-acl")
+    let new_perms = header(req, "x-ms-permissions")
+    let prefix = "${p}/"
+    let dirs: u64 = 0
+    let files: u64 = 0
+    let count = s.accounts[ai].containers[ci].blobs.len()
+    for idx in 0..count {
+        let nm = s.accounts[ai].containers[ci].blobs[idx].name.clone()
+        if nm == p || nm.starts_with(prefix) {
+            let is_dir = s.accounts[ai].containers[ci].blobs[idx].is_dir
+            if is_dir { dirs += 1 } else { files += 1 }
+            if header_exists(req, "x-ms-acl") {
+                if mode == "remove" {
+                    s.accounts[ai].containers[ci].blobs[idx].acl = "".clone()
+                } else {
+                    s.accounts[ai].containers[ci].blobs[idx].acl = new_acl.clone()
+                }
+            }
+            if header_exists(req, "x-ms-permissions") {
+                s.accounts[ai].containers[ci].blobs[idx].permissions = new_perms.clone()
+            }
+            let et = s.next_etag()
+            s.accounts[ai].containers[ci].blobs[idx].etag = et
+            s.accounts[ai].containers[ci].blobs[idx].last_modified_ns = now_ns
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(128)
+    out.push_str("{\"directoriesSuccessful\":")
+    out.push_str(std.text.show(dirs))
+    out.push_str(",\"filesSuccessful\":")
+    out.push_str(std.text.show(files))
+    out.push_str(",\"failureCount\":0,\"failedEntries\":[]}")
+    json_response(200, std.text.from_utf8_lossy(out.view_of()))
+}
+
+pub fn handle_set_filesystem_properties(mut s: Store, req: Request, account: str, cname: str, now_ns: i64) -> HttpResponse fails { ApiError } {
+    let ai = match s.account_index(account) {
+        .Some(v) => v,
+        .None => fail err_container_not_found(),
+    }
+    let ci = match s.accounts[ai].container_index(cname) {
+        .Some(v) => v,
+        .None => fail err_container_not_found(),
+    }
+    if header_exists(req, "x-ms-properties") {
+        let props = parse_properties_header(req)
+        s.accounts[ai].containers[ci].metadata = props
+    }
+    let meta = parse_meta_headers(req)
+    if meta.len() > 0 {
+        s.accounts[ai].containers[ci].metadata = meta
+    }
+    let etag = s.next_etag()
+    s.accounts[ai].containers[ci].etag = etag.clone()
+    s.accounts[ai].containers[ci].last_modified_ns = now_ns
+    let r = response(200)
+    add_common_write_headers(mut r, etag, now_ns)
+    r
+}
+
+pub fn render_service_properties() -> str {
+    "<?xml version=\"1.0\" encoding=\"utf-8\"?><StorageServiceProperties><Logging><Version>1.0</Version><Delete>false</Delete><Read>false</Read><Write>false</Write><RetentionPolicy><Enabled>false</Enabled></RetentionPolicy></Logging><HourMetrics><Version>1.0</Version><Enabled>false</Enabled><RetentionPolicy><Enabled>false</Enabled></RetentionPolicy></HourMetrics><MinuteMetrics><Version>1.0</Version><Enabled>false</Enabled><RetentionPolicy><Enabled>false</Enabled></RetentionPolicy></MinuteMetrics><Cors /></StorageServiceProperties>".clone()
+}
+
+pub fn dispatch(mut s: Store, req: Request, now_ns: i64) -> HttpResponse fails { ApiError } {
+    let segs = path_segments(req.path)
+    if segs.len() == 0 {
+        if req.method == "GET" {
+            return json_response(200, "{\"status\":\"ok\",\"service\":\"blob\"}")
+        }
+        fail err_bad_request("The request path is invalid.")
+    }
+    let account = segs[0].clone()
+    let restype = query_value(req, "restype", "")
+    let comp = query_value(req, "comp", "")
+    let resource = query_value(req, "resource", "")
+    let action = query_value(req, "action", "")
+    if segs.len() == 1 {
+        if req.method == "GET" {
+            if comp == "list" || resource == "account" {
+                if comp == "properties" || (restype == "account" && comp == "properties") {
+                    let r = xml_response(200, render_service_properties())
+                    add_header(mut r, "x-ms-sku-name", "Standard_LRS")
+                    add_header(mut r, "x-ms-account-kind", "StorageV2")
+                    return r
+                }
+                return handle_list_containers(s, req, account)
+            }
+            if comp == "properties" || comp == "stats" {
+                let r = xml_response(200, render_service_properties())
+                add_header(mut r, "x-ms-sku-name", "Standard_LRS")
+                add_header(mut r, "x-ms-account-kind", "StorageV2")
+                return r
+            }
+            if restype == "account" {
+                let r = response(200)
+                add_header(mut r, "x-ms-sku-name", "Standard_LRS")
+                add_header(mut r, "x-ms-account-kind", "StorageV2")
+                return r
+            }
+            return handle_list_containers(s, req, account)
+        }
+        if req.method == "HEAD" {
+            let r = response(200)
+            add_header(mut r, "x-ms-sku-name", "Standard_LRS")
+            add_header(mut r, "x-ms-account-kind", "StorageV2")
+            return r
+        }
+        fail err_method()
+    }
+    let cname = segs[1].clone()
+    let bname = join_path_segments(segs, 2)
+    if seps_empty(bname) {
+        if req.method == "PUT" {
+            if resource == "filesystem" || restype == "container" || resource == "account" {
+                if comp == "metadata" {
+                    return handle_set_container_metadata(mut s, req, account, cname, now_ns)?
+                }
+                if comp == "acl" {
+                    return handle_set_container_acl(mut s, req, account, cname, now_ns)?
+                }
+                if comp == "properties" {
+                    return handle_set_container_properties(mut s, req, account, cname, now_ns)?
+                }
+                return handle_create_container(mut s, req, account, cname, now_ns)?
+            }
+            fail err_method()
+        }
+        if req.method == "PATCH" {
+            if resource == "filesystem" {
+                return handle_set_filesystem_properties(mut s, req, account, cname, now_ns)?
+            }
+            fail err_method()
+        }
+        if req.method == "DELETE" {
+            return handle_delete_container(mut s, req, account, cname, now_ns)?
+        }
+        if req.method == "GET" || req.method == "HEAD" {
+            if restype == "container" && comp == "list" {
+                return handle_list_blobs(s, req, account, cname)?
+            }
+            if restype == "container" && comp == "acl" {
+                return handle_get_container_acl(s, req, account, cname)?
+            }
+            if resource == "filesystem" && query_has(req, "recursive") {
+                return handle_list_paths(s, req, account, cname)?
+            }
+            if restype == "container" || resource == "filesystem" || comp == "metadata" || comp == "properties" {
+                return handle_get_container(s, req, account, cname, now_ns)?
+            }
+            if req.method == "GET" {
+                return handle_list_blobs(s, req, account, cname)?
+            }
+            return handle_get_container(s, req, account, cname, now_ns)?
+        }
+        fail err_method()
+    }
+    // Blob or DataLake path operations.
+    if req.method == "PUT" {
+        if header_exists(req, "x-ms-rename-source") {
+            return handle_rename_path(mut s, req, account, cname, bname, now_ns)?
+        }
+        if resource == "file" || resource == "directory" {
+            return handle_create_path(mut s, req, account, cname, bname, now_ns)?
+        }
+        if comp == "block" {
+            return handle_stage_block(mut s, req, account, cname, bname, now_ns)?
+        }
+        if comp == "blocklist" {
+            return handle_commit_block_list(mut s, req, account, cname, bname, now_ns)?
+        }
+        if comp == "appendblock" {
+            return handle_append_block(mut s, req, account, cname, bname, now_ns)?
+        }
+        if comp == "page" {
+            return handle_upload_pages(mut s, req, account, cname, bname, now_ns)?
+        }
+        if comp == "metadata" {
+            return handle_set_blob_metadata(mut s, req, account, cname, bname, now_ns)?
+        }
+        if comp == "properties" {
+            return handle_set_blob_properties(mut s, req, account, cname, bname, now_ns)?
+        }
+        if comp == "tags" {
+            return handle_set_blob_tags(mut s, req, account, cname, bname, now_ns)?
+        }
+        if comp == "" {
+            return handle_put_blob(mut s, req, account, cname, bname, now_ns)?
+        }
+        fail err_bad_request("Unsupported blob operation.")
+    }
+    if req.method == "PATCH" {
+        if action == "append" || (resource == "file" && action == "" && query_has(req, "position")) {
+            return handle_append_data(mut s, req, account, cname, bname, now_ns)?
+        }
+        if action == "flush" {
+            return handle_flush_data(mut s, req, account, cname, bname, now_ns)?
+        }
+        if action == "setAccessControl" {
+            return handle_set_acl(mut s, req, account, cname, bname, now_ns)?
+        }
+        if action == "setAccessControlRecursive" {
+            return handle_set_acl_recursive(mut s, req, account, cname, bname, now_ns)?
+        }
+        if action == "setProperties" {
+            return handle_set_blob_properties(mut s, req, account, cname, bname, now_ns)?
+        }
+        fail err_bad_request("Unsupported path action.")
+    }
+    if req.method == "GET" || req.method == "HEAD" {
+        if comp == "blocklist" {
+            return handle_get_block_list(s, req, account, cname, bname)?
+        }
+        if comp == "tags" {
+            return handle_get_blob_tags(s, req, account, cname, bname)?
+        }
+        if action == "getStatus" {
+            return handle_get_blob(s, req, account, cname, bname, req.method == "HEAD")?
+        }
+        return handle_get_blob(s, req, account, cname, bname, req.method == "HEAD")?
+    }
+    if req.method == "DELETE" {
+        return handle_delete_blob(mut s, req, account, cname, bname, now_ns)?
+    }
+    fail err_method()
+}
+
+pub fn seps_empty(s: str) -> bool {
+    s.len() == 0
+}

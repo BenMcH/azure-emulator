@@ -1,0 +1,1118 @@
+namespace files
+
+pub const DEFAULT_PORT: str = "10003"
+pub const LOOPBACK: u32 = 2130706433
+pub const LISTENER: u64 = 9223372036854775808
+pub const API_VERSION: str = "2026-10-06"
+
+pub struct HttpRequest {
+    method: str,
+    path: str,
+    query: Vec<QueryPair>,
+    headers: Vec<Header>,
+    body: std.bytes.Bytes,
+}
+
+pub struct HttpResponse {
+    status: u16,
+    content_type: str,
+    headers: Vec<Header>,
+    body: std.bytes.Bytes,
+    explicit_length: Option<u64>,
+}
+
+pub struct Server {
+    store: Store,
+    conns: Map<i32, Conn>,
+}
+
+pub struct Conn {
+    inbox: std.bytes.Bytes,
+    outbox: std.bytes.Bytes,
+    responded: bool,
+}
+
+pub enum ParseState {
+    NeedMore
+    Bad { detail: str }
+    Ready { request: HttpRequest }
+}
+
+@derive(Copy)
+pub enum Step {
+    Moved { n: u64 }
+    Blocked
+    Ended
+    Failed
+}
+
+pub fn Conn.new() -> Conn {
+    Conn {
+        inbox: std.bytes.Bytes.with_capacity(8192),
+        outbox: std.bytes.Bytes.with_capacity(8192),
+        responded: false,
+    }
+}
+
+pub fn Server.new() -> Server {
+    Server { store: Store.new(), conns: Map.new() }
+}
+
+pub fn Step.of(err: std.sys.IoError) -> Step {
+    match err.kind {
+        .WouldBlock => .Blocked,
+        .Other(code) => if code == std.os.EINTR { .Blocked } else { .Failed },
+        _ => .Failed,
+    }
+}
+
+pub fn read_some(fd: i32, mut into: std.bytes.Bytes) -> Step needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let got: Step = try {
+        let n = std.sys.Net.recv_upto(f, mut into, 65536)?
+        if n == 0 { .Ended } else { .Moved(n) }
+    } catch { err => Step.of(err) }
+    let _ = std.os.into_raw(move f)
+    got
+}
+
+pub fn write_some(fd: i32, tx: std.bytes.Bytes, from: u64) -> Step needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let put: Step = try {
+        .Moved(std.sys.Net.send_from(f, tx, from)?)
+    } catch { err => Step.of(err) }
+    let _ = std.os.into_raw(move f)
+    put
+}
+
+pub fn close_fd(fd: i32) needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    std.sys.Net.close_quiet(move f)
+}
+
+pub fn watch_token(mut poll: std.sys.Poller, fd: i32, raw: u64, interest: std.sys.Interest) -> bool needs { std.sys.Poll } {
+    let token = std.sys.Token { raw: raw }
+    try {
+        std.sys.Poll.modify(mut poll, fd, token, interest)?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => {
+            try {
+                std.sys.Poll.register(mut poll, fd, token, interest)?
+                true
+            } catch {
+                std.sys.IoError { kind: _, path: _ } => false,
+            }
+        },
+    }
+}
+
+pub fn watch(mut poll: std.sys.Poller, fd: i32, interest: std.sys.Interest) -> bool needs { std.sys.Poll } {
+    watch_token(mut poll, fd, fd.to_u64() + 1, interest)
+}
+
+pub fn find_header_end(data: [u8]) -> Option<u64> {
+    if data.len() < 4 {
+        return .None
+    }
+    let i: u64 = 0
+    while i + 3 < data.len() {
+        if data[i] == '\r' && data[i + 1] == '\n' && data[i + 2] == '\r' && data[i + 3] == '\n' {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn parse_request(data: [u8]) -> ParseState {
+    let header_end = match find_header_end(data) {
+        .Some(value) => value,
+        .None => return .NeedMore,
+    }
+    let header_bytes = data[0..header_end]
+    let header_text: str = try {
+        std.text.from_utf8_slice(header_bytes)?
+    } catch {
+        std.Malformed { .. } => return .Bad { detail: "The HTTP request headers are not valid UTF-8." },
+    }
+    let lines = header_text.split("\r\n")
+    if lines.len() == 0 {
+        return .Bad { detail: "The HTTP request line is missing." }
+    }
+    let request_parts = lines[0].split(" ")
+    if request_parts.len() != 3 {
+        return .Bad { detail: "The HTTP request line is malformed." }
+    }
+    let method = request_parts[0].clone()
+    let target = request_parts[1].clone()
+    let headers = Vec.new()
+    let content_length: u64 = 0
+    let has_chunked = false
+    for i in 1..lines.len() {
+        let line = lines[i]
+        if line.len() == 0 {
+            continue
+        }
+        let colon = try { line.find(":")? } catch {
+            std.NotFound {} => return .Bad { detail: "An HTTP header is missing ':'." },
+        }
+        let name = line[0..colon].clone()
+        let lower = std.text.ascii_lower_str(name)
+        let value = line[colon + 1..line.len()].trim().clone()
+        if lower == "content-length" {
+            let parsed: u64 = try { std.num.parse_u64(value)? } catch {
+                std.Malformed { .. } => return .Bad { detail: "The Content-Length header is invalid." },
+                std.Overflow {} => return .Bad { detail: "The Content-Length header is too large." },
+            }
+            content_length = parsed
+        }
+        if lower == "transfer-encoding" {
+            let lv = std.text.ascii_lower_str(value)
+            if lv.contains("chunked") {
+                has_chunked = true
+            }
+        }
+        headers.push(Header { name: name, value: value })
+    }
+    if has_chunked {
+        return .Bad { detail: "Chunked request bodies are not supported." }
+    }
+    if content_length > 268435456u64 {
+        return .Bad { detail: "The request body is too large." }
+    }
+    let total = header_end + 4 + content_length
+    if data.len() < total {
+        return .NeedMore
+    }
+    let body = std.bytes.Bytes.with_capacity(content_length)
+    if content_length > 0 {
+        body.push_bytes(data[header_end + 4..total])
+    }
+    let qpos = try { target.find("?")? } catch { std.NotFound {} => target.len() }
+    let raw_path = if qpos >= target.len() { target.clone() } else { target[0..qpos].clone() }
+    let raw_query = if qpos >= target.len() { "" } else { target[qpos + 1..target.len()].clone() }
+    let query: Vec<QueryPair> = try {
+        parse_query(raw_query)?
+    } catch {
+        ApiError { status: _, code: _, message: detail } => return .Bad { detail: detail },
+    }
+    .Ready { request: HttpRequest { method: method, path: raw_path, query: query, headers: headers, body: body } }
+}
+
+pub fn header_opt(req: HttpRequest, name: str) -> Option<str> {
+    for i in 0..req.headers.len() {
+        if std.text.eq_ignore_ascii_case(req.headers[i].name, name) {
+            return .Some(req.headers[i].value.clone())
+        }
+    }
+    .None
+}
+
+pub fn request_header(req: HttpRequest, name: str) -> str {
+    match header_opt(req, name) {
+        .Some(v) => v.clone(),
+        .None => "",
+    }
+}
+
+pub fn has_header(req: HttpRequest, name: str) -> bool {
+    header_opt(req, name).is_some()
+}
+
+pub fn query_param(req: HttpRequest, name: str) -> str {
+    query_value(req.query, name)
+}
+
+pub fn query_has(req: HttpRequest, name: str) -> bool {
+    query_find(req.query, name).is_some()
+}
+
+pub fn parse_metadata(req: HttpRequest) -> Vec<Meta> {
+    let out = Vec.new()
+    for i in 0..req.headers.len() {
+        let h = req.headers[i]
+        let lower = std.text.ascii_lower_str(h.name)
+        if lower.starts_with("x-ms-meta-") && h.name.len() > 10 {
+            out.push(Meta { name: h.name[10..h.name.len()].clone(), value: h.value.clone() })
+        }
+    }
+    out
+}
+
+pub fn response(status: u16, content_type: str, move body: std.bytes.Bytes) -> HttpResponse {
+    HttpResponse {
+        status: status,
+        content_type: content_type.clone(),
+        headers: Vec.new(),
+        body: body,
+        explicit_length: .None,
+    }
+}
+
+pub fn empty_body() -> std.bytes.Bytes {
+    std.bytes.Bytes.with_capacity(0)
+}
+
+pub fn text_response(status: u16, content_type: str, text: str) -> HttpResponse {
+    let body = std.bytes.Bytes.with_capacity(text.len())
+    body.push_str(text)
+    response(status, content_type, move body)
+}
+
+pub fn add_header(mut r: HttpResponse, name: str, value: str) {
+    r.headers.push(Header { name: name.clone(), value: value.clone() })
+}
+
+pub fn set_etag(mut r: HttpResponse, etag: str) {
+    add_header(mut r, "ETag", "\"${etag}\"")
+}
+
+pub fn add_meta_headers(mut r: HttpResponse, metadata: [Meta]) {
+    for i in 0..metadata.len() {
+        add_header(mut r, "x-ms-meta-${metadata[i].name}", metadata[i].value)
+    }
+}
+
+pub fn status_reason(status: u16) -> str {
+    if status == 200 { "OK" }
+    else if status == 201 { "Created" }
+    else if status == 202 { "Accepted" }
+    else if status == 204 { "No Content" }
+    else if status == 206 { "Partial Content" }
+    else if status == 304 { "Not Modified" }
+    else if status == 400 { "Bad Request" }
+    else if status == 403 { "Forbidden" }
+    else if status == 404 { "Not Found" }
+    else if status == 405 { "Method Not Allowed" }
+    else if status == 409 { "Conflict" }
+    else if status == 412 { "Precondition Failed" }
+    else if status == 416 { "Requested Range Not Satisfiable" }
+    else if status == 500 { "Internal Server Error" }
+    else if status == 501 { "Not Implemented" }
+    else { "OK" }
+}
+
+pub fn response_has_header(resp: HttpResponse, name: str) -> bool {
+    for i in 0..resp.headers.len() {
+        if std.text.eq_ignore_ascii_case(resp.headers[i].name, name) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn render_http_response(resp: HttpResponse, head: bool, seq: u64, now_ns: i64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(512 + resp.body.len())
+    out.push_str("HTTP/1.1 ")
+    out.push_str(std.text.show(resp.status.to_u64()))
+    out.push_str(" ")
+    out.push_str(status_reason(resp.status))
+    out.push_str("\r\n")
+    if resp.content_type.len() > 0 {
+        out.push_str("Content-Type: ")
+        out.push_str(resp.content_type)
+        out.push_str("\r\n")
+    }
+    out.push_str("Date: ")
+    out.push_str(http_date(now_ns))
+    out.push_str("\r\n")
+    out.push_str("x-ms-request-id: ")
+    out.push_str(std.text.show(seq))
+    out.push_str("\r\n")
+    out.push_str("x-ms-version: ")
+    out.push_str(API_VERSION)
+    out.push_str("\r\n")
+    for i in 0..resp.headers.len() {
+        out.push_str(resp.headers[i].name)
+        out.push_str(": ")
+        out.push_str(resp.headers[i].value)
+        out.push_str("\r\n")
+    }
+    if !response_has_header(resp, "content-length") {
+        out.push_str("Content-Length: ")
+        if resp.explicit_length is .Some(n) {
+            out.push_str(std.text.show(n))
+        } else {
+            out.push_str(std.text.show(resp.body.len()))
+        }
+        out.push_str("\r\n")
+    }
+    out.push_str("Connection: close\r\n\r\n")
+    if !head && resp.body.len() > 0 {
+        out.push_bytes(resp.body.view_of())
+    }
+    out
+}
+
+pub fn xml_error_response(err: ApiError) -> HttpResponse {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("<?xml version=\"1.0\" encoding=\"utf-8\"?><Error><Code>")
+    out.push_str(xml_escape(err.code))
+    out.push_str("</Code><Message>")
+    out.push_str(xml_escape(err.message))
+    out.push_str("</Message></Error>")
+    let r = response(err.status, "application/xml", move out)
+    add_header(mut r, "x-ms-error-code", err.code)
+    r
+}
+
+pub fn xml_response(move body: std.bytes.Bytes) -> HttpResponse {
+    response(200, "application/xml", move body)
+}
+
+pub fn add_share_headers(mut r: HttpResponse, info: ShareInfo) {
+    set_etag(mut r, info.etag)
+    add_header(mut r, "Last-Modified", http_date(info.modified_ns))
+    add_header(mut r, "x-ms-share-quota", std.text.show(info.quota))
+    if info.access_tier.len() > 0 {
+        add_header(mut r, "x-ms-access-tier", info.access_tier)
+    }
+    add_meta_headers(mut r, info.metadata)
+}
+
+pub fn add_dir_headers(mut r: HttpResponse, info: DirInfo) {
+    set_etag(mut r, info.etag)
+    add_header(mut r, "Last-Modified", http_date(info.modified_ns))
+    add_header(mut r, "x-ms-file-attributes", info.attributes)
+    add_header(mut r, "x-ms-file-creation-time", iso_date(info.creation_ns))
+    add_header(mut r, "x-ms-file-last-write-time", iso_date(info.modified_ns))
+    add_header(mut r, "x-ms-file-change-time", iso_date(info.modified_ns))
+    add_header(mut r, "x-ms-file-id", info.file_id)
+    add_header(mut r, "x-ms-file-parent-id", info.parent_id)
+    add_header(mut r, "x-ms-server-encrypted", "true")
+    add_meta_headers(mut r, info.metadata)
+}
+
+pub fn add_file_base_headers(mut r: HttpResponse, info: FileInfo) {
+    set_etag(mut r, info.etag)
+    add_header(mut r, "Last-Modified", http_date(info.modified_ns))
+    add_header(mut r, "x-ms-type", "File")
+    add_header(mut r, "x-ms-file-attributes", info.attributes)
+    add_header(mut r, "x-ms-file-creation-time", iso_date(info.creation_ns))
+    add_header(mut r, "x-ms-file-last-write-time", iso_date(info.modified_ns))
+    add_header(mut r, "x-ms-file-change-time", iso_date(info.modified_ns))
+    add_header(mut r, "x-ms-file-id", info.file_id)
+    add_header(mut r, "x-ms-file-parent-id", info.parent_id)
+    add_header(mut r, "x-ms-server-encrypted", "true")
+    add_header(mut r, "x-ms-lease-status", "unlocked")
+    add_header(mut r, "x-ms-lease-state", "available")
+    if info.content_encoding.len() > 0 {
+        add_header(mut r, "Content-Encoding", info.content_encoding)
+    }
+    if info.content_language.len() > 0 {
+        add_header(mut r, "Content-Language", info.content_language)
+    }
+    if info.content_disposition.len() > 0 {
+        add_header(mut r, "Content-Disposition", info.content_disposition)
+    }
+    if info.cache_control.len() > 0 {
+        add_header(mut r, "Cache-Control", info.cache_control)
+    }
+    if info.content_md5.len() > 0 {
+        add_header(mut r, "Content-MD5", info.content_md5.clone())
+        add_header(mut r, "x-ms-content-md5", info.content_md5)
+    }
+    add_meta_headers(mut r, info.metadata)
+}
+
+pub fn file_content_type(info: FileInfo) -> str {
+    if info.content_type.len() > 0 {
+        return info.content_type.clone()
+    }
+    "application/octet-stream"
+}
+
+fn include_has(req: HttpRequest, word: str) -> bool {
+    let raw = query_param(req, "include")
+    let parts = raw.split(",")
+    for p in parts {
+        if std.text.eq_ignore_ascii_case(p.trim(), word) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn render_share_list(account: str, host: str, listing: ShareListing, include_metadata: bool, prefix: str, marker: str, maxresults: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("<?xml version=\"1.0\" encoding=\"utf-8\"?><EnumerationResults ServiceEndpoint=\"http://")
+    out.push_str(xml_escape(host))
+    out.push_str("/")
+    out.push_str(xml_escape(account))
+    out.push_str("/\"><Prefix>")
+    out.push_str(xml_escape(prefix))
+    out.push_str("</Prefix><Marker>")
+    out.push_str(xml_escape(marker))
+    out.push_str("</Marker><MaxResults>")
+    out.push_u64(maxresults)
+    out.push_str("</MaxResults><Shares>")
+    for i in 0..listing.items.len() {
+        let sh = listing.items[i]
+        out.push_str("<Share><Name>")
+        out.push_str(xml_escape(sh.name))
+        out.push_str("</Name><Properties><Last-Modified>")
+        out.push_str(http_date(sh.modified_ns))
+        out.push_str("</Last-Modified><Etag>")
+        out.push_str(xml_escape(sh.etag))
+        out.push_str("</Etag><Quota>")
+        out.push_u64(sh.quota)
+        out.push_str("</Quota></Properties>")
+        if include_metadata {
+            out.push_str("<Metadata>")
+            for j in 0..sh.metadata.len() {
+                out.push_str("<")
+                out.push_str(sh.metadata[j].name)
+                out.push_str(">")
+                out.push_str(xml_escape(sh.metadata[j].value))
+                out.push_str("</")
+                out.push_str(sh.metadata[j].name)
+                out.push_str(">")
+            }
+            out.push_str("</Metadata>")
+        }
+        out.push_str("</Share>")
+    }
+    out.push_str("</Shares><NextMarker>")
+    out.push_str(xml_escape(listing.next_marker))
+    out.push_str("</NextMarker></EnumerationResults>")
+    out
+}
+
+pub fn render_dir_list(
+    account: str,
+    host: str,
+    share: str,
+    dir_path: str,
+    listing: DirListing,
+    prefix: str,
+    marker: str,
+    maxresults: u64,
+) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("<?xml version=\"1.0\" encoding=\"utf-8\"?><EnumerationResults ServiceEndpoint=\"http://")
+    out.push_str(xml_escape(host))
+    out.push_str("/")
+    out.push_str(xml_escape(account))
+    out.push_str("/\" ShareName=\"")
+    out.push_str(xml_escape(share))
+    out.push_str("\" DirectoryPath=\"")
+    out.push_str(xml_escape(dir_path))
+    out.push_str("\" Encoded=\"false\"><Prefix>")
+    out.push_str(xml_escape(prefix))
+    out.push_str("</Prefix><Marker>")
+    out.push_str(xml_escape(marker))
+    out.push_str("</Marker><MaxResults>")
+    out.push_u64(maxresults)
+    out.push_str("</MaxResults><Entries>")
+    for i in 0..listing.items.len() {
+        let it = listing.items[i]
+        if it.is_dir {
+            out.push_str("<Directory><Name>")
+        } else {
+            out.push_str("<File><Name>")
+        }
+        out.push_str(xml_escape(it.name))
+        out.push_str("</Name><FileId>")
+        out.push_str(xml_escape(it.file_id))
+        out.push_str("</FileId><Properties><Content-Length>")
+        out.push_u64(it.content_length)
+        out.push_str("</Content-Length><CreationTime>")
+        out.push_str(iso_date(it.creation_ns))
+        out.push_str("</CreationTime><LastWriteTime>")
+        out.push_str(iso_date(it.modified_ns))
+        out.push_str("</LastWriteTime><ChangeTime>")
+        out.push_str(iso_date(it.modified_ns))
+        out.push_str("</ChangeTime><Last-Modified>")
+        out.push_str(http_date(it.modified_ns))
+        out.push_str("</Last-Modified><Etag>")
+        out.push_str(xml_escape(it.etag))
+        out.push_str("</Etag></Properties><Attributes>")
+        out.push_str(xml_escape(it.attributes))
+        out.push_str("</Attributes>")
+        if it.is_dir {
+            out.push_str("</Directory>")
+        } else {
+            out.push_str("</File>")
+        }
+    }
+    out.push_str("</Entries><NextMarker>")
+    out.push_str(xml_escape(listing.next_marker))
+    out.push_str("</NextMarker></EnumerationResults>")
+    out
+}
+
+pub fn render_ranges(ranges: Vec<ByteRange>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("<?xml version=\"1.0\" encoding=\"utf-8\"?><Ranges>")
+    for i in 0..ranges.len() {
+        out.push_str("<Range><Start>")
+        out.push_u64(ranges[i].start)
+        out.push_str("</Start><End>")
+        out.push_u64(ranges[i].end)
+        out.push_str("</End></Range>")
+    }
+    out.push_str("<NextMarker /></Ranges>")
+    out
+}
+
+pub fn handle_list_shares(mut srv: Server, req: HttpRequest, parts: PathParts) -> HttpResponse {
+    let prefix = query_param(req, "prefix")
+    let marker = query_param(req, "marker")
+    let maxresults = parse_u64_or(query_param(req, "maxresults"), 0)
+    let listing = srv.store.list_shares(parts.account, prefix.clone(), marker.clone(), maxresults)
+    let host = request_header(req, "host")
+    let include_meta = include_has(req, "metadata") || include_has(req, "snapshots")
+    let body = render_share_list(parts.account, host, listing, include_meta, prefix, marker, maxresults)
+    xml_response(move body)
+}
+
+pub fn service_properties_xml() -> std.bytes.Bytes {
+    let text = "<?xml version=\"1.0\" encoding=\"utf-8\"?><StorageServiceProperties><HourMetrics><Version>1.0</Version><Enabled>false</Enabled><RetentionPolicy><Enabled>false</Enabled></RetentionPolicy></HourMetrics><MinuteMetrics><Version>1.0</Version><Enabled>false</Enabled><RetentionPolicy><Enabled>false</Enabled></RetentionPolicy></MinuteMetrics><Cors /><ProtocolSettings><SMB><Multichannel><Enabled>false</Enabled></Multichannel><EncryptionInTransit><Required>true</Required></EncryptionInTransit></SMB></ProtocolSettings></StorageServiceProperties>"
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    out.push_str(text)
+    out
+}
+
+pub fn handle_service(mut srv: Server, req: HttpRequest, parts: PathParts) -> HttpResponse fails { ApiError } {
+    let comp = query_param(req, "comp")
+    let restype = query_param(req, "restype")
+    if req.method == "GET" && std.text.eq_ignore_ascii_case(comp, "list") {
+        return handle_list_shares(mut srv, req, parts)
+    }
+    if std.text.eq_ignore_ascii_case(restype, "service") && std.text.eq_ignore_ascii_case(comp, "properties") {
+        if req.method == "GET" {
+            let body = service_properties_xml()
+            return xml_response(move body)
+        }
+        if req.method == "PUT" {
+            return response(202, "", empty_body())
+        }
+        fail method_not_allowed()
+    }
+    fail api_error(404, "ResourceNotFound", "The requested service resource was not found.")
+}
+
+pub fn handle_share(mut srv: Server, req: HttpRequest, parts: PathParts, now_ns: i64) -> HttpResponse fails { ApiError } {
+    let comp = query_param(req, "comp")
+    let name = parts.share
+    if req.method == "PUT" && comp.len() == 0 {
+        let metadata = parse_metadata(req)
+        let quota_raw = request_header(req, "x-ms-share-quota")
+        let quota = if quota_raw.len() > 0 { parse_u64_or(quota_raw, 5120) } else { 5120 }
+        let tier_raw = request_header(req, "x-ms-access-tier")
+        let tier = if tier_raw.len() > 0 { tier_raw } else { "TransactionOptimized" }
+        let info = srv.store.create_share(parts.account, name, metadata, quota, tier, now_ns)?
+        let r = response(201, "", empty_body())
+        add_share_headers(mut r, info)
+        return r
+    }
+    if req.method == "GET" && comp.len() == 0 {
+        let info = srv.store.get_share(parts.account, name)?
+        let r = response(200, "", empty_body())
+        add_share_headers(mut r, info)
+        return r
+    }
+    if req.method == "DELETE" && comp.len() == 0 {
+        srv.store.delete_share(parts.account, name)?
+        let r = response(202, "", empty_body())
+        add_header(mut r, "x-ms-file-share-usage-bytes", "0")
+        add_header(mut r, "x-ms-file-share-snapshot-usage-bytes", "0")
+        return r
+    }
+    if req.method == "PUT" && std.text.eq_ignore_ascii_case(comp, "metadata") {
+        let metadata = parse_metadata(req)
+        let info = srv.store.set_share_metadata(parts.account, name, metadata, now_ns)?
+        let r = response(200, "", empty_body())
+        add_share_headers(mut r, info)
+        return r
+    }
+    if req.method == "PUT" && std.text.eq_ignore_ascii_case(comp, "properties") {
+        let quota_raw = request_header(req, "x-ms-share-quota")
+        let has_quota = quota_raw.len() > 0
+        let quota = parse_u64_or(quota_raw, 0)
+        let tier_raw = request_header(req, "x-ms-access-tier")
+        let has_tier = tier_raw.len() > 0
+        let tier = if has_tier { tier_raw } else { "TransactionOptimized" }
+        let info = srv.store.set_share_properties(parts.account, name, has_quota, quota, has_tier, tier, now_ns)?
+        let r = response(200, "", empty_body())
+        add_share_headers(mut r, info)
+        return r
+    }
+    if req.method == "PUT" && std.text.eq_ignore_ascii_case(comp, "snapshot") {
+        let snap = srv.store.create_snapshot(parts.account, name, now_ns)?
+        let info = srv.store.get_share(parts.account, name)?
+        let r = response(201, "", empty_body())
+        add_share_headers(mut r, info)
+        add_header(mut r, "x-ms-snapshot", snap)
+        return r
+    }
+    if req.method == "GET" && std.text.eq_ignore_ascii_case(comp, "stats") {
+        let used = srv.store.share_usage(parts.account, name)?
+        let out = std.bytes.Bytes.with_capacity(160)
+        out.push_str("<?xml version=\"1.0\" encoding=\"utf-8\"?><ShareStats><ShareUsageBytes>")
+        out.push_u64(used)
+        out.push_str("</ShareUsageBytes></ShareStats>")
+        return xml_response(move out)
+    }
+    if req.method == "GET" && std.text.eq_ignore_ascii_case(comp, "acl") {
+        return xml_response(text_bytes("<?xml version=\"1.0\" encoding=\"utf-8\"?><SignedIdentifiers />"))
+    }
+    if req.method == "PUT" && std.text.eq_ignore_ascii_case(comp, "acl") {
+        return response(200, "", empty_body())
+    }
+    fail method_not_allowed()
+}
+
+pub fn text_bytes(text: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    out.push_str(text)
+    out
+}
+
+pub fn handle_dir(mut srv: Server, req: HttpRequest, parts: PathParts, now_ns: i64) -> HttpResponse fails { ApiError } {
+    let comp = query_param(req, "comp")
+    let path = parts.rest
+    if req.method == "PUT" && comp.len() == 0 {
+        let metadata = parse_metadata(req)
+        let info = srv.store.create_dir(parts.account, parts.share, path, metadata, now_ns)?
+        let r = response(201, "", empty_body())
+        add_dir_headers(mut r, info)
+        return r
+    }
+    if req.method == "GET" && comp.len() == 0 {
+        let info = srv.store.get_dir(parts.account, parts.share, path)?
+        let r = response(200, "", empty_body())
+        add_dir_headers(mut r, info)
+        return r
+    }
+    if req.method == "DELETE" && comp.len() == 0 {
+        srv.store.delete_dir(parts.account, parts.share, path)?
+        return response(202, "", empty_body())
+    }
+    if req.method == "PUT" && std.text.eq_ignore_ascii_case(comp, "metadata") {
+        let metadata = parse_metadata(req)
+        let info = srv.store.set_dir_metadata(parts.account, parts.share, path, metadata, now_ns)?
+        let r = response(200, "", empty_body())
+        add_dir_headers(mut r, info)
+        return r
+    }
+    if req.method == "PUT" && std.text.eq_ignore_ascii_case(comp, "properties") {
+        let attr_opt = header_opt(req, "x-ms-file-attributes")
+        let info = srv.store.set_dir_properties(parts.account, parts.share, path, attr_opt, now_ns)?
+        let r = response(200, "", empty_body())
+        add_dir_headers(mut r, info)
+        return r
+    }
+    if req.method == "GET" && std.text.eq_ignore_ascii_case(comp, "list") {
+        let prefix = query_param(req, "prefix")
+        let marker = query_param(req, "marker")
+        let maxresults = parse_u64_or(query_param(req, "maxresults"), 0)
+        let listing = srv.store.list_dir(parts.account, parts.share, path, prefix.clone(), marker.clone(), maxresults)?
+        let host = request_header(req, "host")
+        let body = render_dir_list(parts.account, host, parts.share, path, listing, prefix, marker, maxresults)
+        return xml_response(move body)
+    }
+    fail method_not_allowed()
+}
+
+pub fn make_file_update(req: HttpRequest) -> FileUpdate {
+    FileUpdate {
+        has_resize: has_header(req, "x-ms-content-length"),
+        new_size: parse_u64_or(request_header(req, "x-ms-content-length"), 0),
+        has_content_type: has_header(req, "x-ms-content-type"),
+        content_type: request_header(req, "x-ms-content-type"),
+        has_content_encoding: has_header(req, "x-ms-content-encoding"),
+        content_encoding: request_header(req, "x-ms-content-encoding"),
+        has_content_language: has_header(req, "x-ms-content-language"),
+        content_language: request_header(req, "x-ms-content-language"),
+        has_content_disposition: has_header(req, "x-ms-content-disposition"),
+        content_disposition: request_header(req, "x-ms-content-disposition"),
+        has_cache_control: has_header(req, "x-ms-cache-control"),
+        cache_control: request_header(req, "x-ms-cache-control"),
+        has_content_md5: has_header(req, "x-ms-content-md5") || has_header(req, "content-md5"),
+        content_md5: if has_header(req, "x-ms-content-md5") { request_header(req, "x-ms-content-md5") } else { request_header(req, "content-md5") },
+        has_attributes: has_header(req, "x-ms-file-attributes"),
+        attributes: request_header(req, "x-ms-file-attributes"),
+    }
+}
+
+pub fn range_header_of(req: HttpRequest) -> Option<RangeSpec> {
+    if header_opt(req, "x-ms-range") is .Some(v) {
+        return parse_range_header(v)
+    }
+    if header_opt(req, "range") is .Some(v) {
+        return parse_range_header(v)
+    }
+    .None
+}
+
+pub fn handle_file(mut srv: Server, req: HttpRequest, parts: PathParts, now_ns: i64) -> HttpResponse fails { ApiError } {
+    let comp = query_param(req, "comp")
+    let path = parts.rest
+    if req.method == "PUT" && comp.len() == 0 {
+        let size_raw = request_header(req, "x-ms-content-length")
+        if size_raw.len() == 0 {
+            fail bad_request("The x-ms-content-length header is required.")
+        }
+        let size = parse_u64_or(size_raw, std.u64.MAX)
+        if size == std.u64.MAX {
+            fail bad_request("The x-ms-content-length header is invalid.")
+        }
+        let metadata = parse_metadata(req)
+        let ctype = if has_header(req, "x-ms-content-type") { request_header(req, "x-ms-content-type") } else { "application/octet-stream" }
+        let cenc = request_header(req, "x-ms-content-encoding")
+        let clang = request_header(req, "x-ms-content-language")
+        let cdisp = request_header(req, "x-ms-content-disposition")
+        let cctl = request_header(req, "x-ms-cache-control")
+        let cmd5 = if has_header(req, "x-ms-content-md5") { request_header(req, "x-ms-content-md5") } else { request_header(req, "content-md5") }
+        let attr = if has_header(req, "x-ms-file-attributes") { request_header(req, "x-ms-file-attributes") } else { "Archive" }
+        let info = srv.store.create_file(
+            parts.account,
+            parts.share,
+            path,
+            size,
+            metadata,
+            ctype,
+            cenc,
+            clang,
+            cdisp,
+            cctl,
+            cmd5,
+            attr,
+            req.body.view_of(),
+            now_ns,
+        )?
+        let r = response(201, "", empty_body())
+        add_file_base_headers(mut r, info)
+        return r
+    }
+    if req.method == "PUT" && std.text.eq_ignore_ascii_case(comp, "range") {
+        let spec = match range_header_of(req) {
+            .Some(s) => s,
+            .None => fail bad_request("A valid Range header is required for upload range."),
+        }
+        if !spec.has_start || !spec.has_end || spec.end < spec.start {
+            fail bad_request("A complete byte range is required for upload range.")
+        }
+        let mode = request_header(req, "x-ms-write")
+        let clear = std.text.eq_ignore_ascii_case(mode, "clear")
+        let info = srv.store.update_range(parts.account, parts.share, path, spec.start, spec.end, req.body.view_of(), clear, now_ns)?
+        let r = response(201, "", empty_body())
+        add_file_base_headers(mut r, info)
+        return r
+    }
+    if req.method == "PUT" && std.text.eq_ignore_ascii_case(comp, "properties") {
+        let upd = make_file_update(req)
+        let info = srv.store.set_file_properties(parts.account, parts.share, path, upd, now_ns)?
+        let r = response(200, "", empty_body())
+        add_file_base_headers(mut r, info)
+        return r
+    }
+    if req.method == "PUT" && std.text.eq_ignore_ascii_case(comp, "metadata") {
+        let metadata = parse_metadata(req)
+        let info = srv.store.set_file_metadata(parts.account, parts.share, path, metadata, now_ns)?
+        let r = response(200, "", empty_body())
+        add_file_base_headers(mut r, info)
+        return r
+    }
+    if req.method == "HEAD" && comp.len() == 0 {
+        let info = srv.store.get_file_info(parts.account, parts.share, path)?
+        let size = info.content_length
+        let ctype = info.content_type.clone()
+        let r = response(200, ctype, empty_body())
+        r.explicit_length = .Some(size)
+        add_file_base_headers(mut r, info)
+        return r
+    }
+    if req.method == "GET" && comp.len() == 0 {
+        let rspec = range_header_of(req)
+        let result = srv.store.read_file(parts.account, parts.share, path, rspec)?
+        let status: u16 = if result.partial { 206 } else { 200 }
+        let ctype = file_content_type(result.info)
+        let body_len = result.body.len()
+        let content_range = result.content_range
+        let r = response(status, ctype, move result.body)
+        r.explicit_length = .Some(body_len)
+        add_file_base_headers(mut r, result.info)
+        add_header(mut r, "Accept-Ranges", "bytes")
+        if content_range.len() > 0 {
+            add_header(mut r, "Content-Range", content_range)
+        }
+        return r
+    }
+    if req.method == "GET" && std.text.eq_ignore_ascii_case(comp, "rangelist") {
+        let qr = range_header_of(req)
+        let ranges = srv.store.list_ranges(parts.account, parts.share, path, qr)?
+        let info = srv.store.get_file_info(parts.account, parts.share, path)?
+        let body = render_ranges(ranges)
+        let r = xml_response(move body)
+        r.explicit_length = .Some(r.body.len())
+        add_header(mut r, "x-ms-content-length", std.text.show(info.content_length))
+        set_etag(mut r, info.etag)
+        add_header(mut r, "Last-Modified", http_date(info.modified_ns))
+        return r
+    }
+    if req.method == "DELETE" && comp.len() == 0 {
+        srv.store.delete_file(parts.account, parts.share, path)?
+        return response(202, "", empty_body())
+    }
+    fail method_not_allowed()
+}
+
+pub fn handle(mut srv: Server, req: HttpRequest, now_ns: i64) -> std.bytes.Bytes {
+    let head = req.method == "HEAD"
+    let resp = try {
+        let parts = parse_path(req.path)?
+        if parts.account.len() == 0 {
+            if req.method == "GET" && (req.path == "/" || req.path == "") {
+                let b = text_bytes("azure files emulator\n")
+                response(200, "text/plain", move b)
+            } else {
+                fail api_error(404, "ResourceNotFound", "The requested resource does not exist.")
+            }
+        } else if parts.share.len() == 0 {
+            handle_service(mut srv, req, parts)?
+        } else {
+            let restype = query_param(req, "restype")
+            if std.text.eq_ignore_ascii_case(restype, "share") {
+                handle_share(mut srv, req, parts, now_ns)?
+            } else if std.text.eq_ignore_ascii_case(restype, "directory") {
+                handle_dir(mut srv, req, parts, now_ns)?
+            } else {
+                handle_file(mut srv, req, parts, now_ns)?
+            }
+        }
+    } catch {
+        err => xml_error_response(err),
+    }
+    let seq = srv.store.seq
+    render_http_response(resp, head, seq, now_ns)
+}
+
+pub fn process_inbox(mut srv: Server, mut c: Conn, now_ns: i64) {
+    if c.responded {
+        return
+    }
+    match parse_request(c.inbox.view_of()) {
+        .NeedMore => {},
+        .Bad { detail: detail } => {
+            let resp = xml_error_response(bad_request(detail))
+            let bytes = render_http_response(resp, false, srv.store.seq, now_ns)
+            c.outbox.push_bytes(bytes.view_of())
+            c.responded = true
+        },
+        .Ready { request: req } => {
+            let bytes = handle(mut srv, req, now_ns)
+            c.outbox.push_bytes(bytes.view_of())
+            c.responded = true
+        },
+    }
+}
+
+pub fn flush(mut poll: std.sys.Poller, fd: i32, mut c: Conn) -> bool needs { std.sys.Poll, std.sys.Net } {
+    let sent: Step = loop (at: u64 = 0) {
+        if at == c.outbox.len() {
+            break .Moved(at)
+        }
+        match write_some(fd, c.outbox, at) {
+            .Moved(n) => continue(at + n),
+            .Blocked => break .Moved(at),
+            _ => break .Failed,
+        }
+    }
+    match sent {
+        .Moved(n) => {
+            c.outbox.consume(n)
+            if c.outbox.len() == 0 {
+                return !c.responded
+            }
+            watch(mut poll, fd, std.sys.Interest.of(.Writable))
+        },
+        _ => false,
+    }
+}
+
+pub fn hang_up(mut s: Server, mut poll: std.sys.Poller, fd: i32) needs { std.sys.Poll, std.sys.Net } {
+    let _ = s.conns.remove(fd)
+    std.sys.Poll.deregister(mut poll, fd) ?? ()
+    close_fd(fd)
+}
+
+pub fn accept_all(mut s: Server, mut poll: std.sys.Poller, listener: i32) needs { std.sys.Poll, std.sys.Net } {
+    loop {
+        let l = std.os.from_raw(listener)
+        let next: Option<std.os.Fd> = try {
+            .Some(std.sys.Net.accept_nonblocking(l)?)
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => .None,
+        }
+        let _ = std.os.into_raw(move l)
+        match next {
+            .None => break,
+            .Some(client) => {
+                let fd = std.os.into_raw(move client)
+                if watch(mut poll, fd, std.sys.Interest.of(.Readable)) {
+                    s.conns.insert(fd, Conn.new())
+                } else {
+                    close_fd(fd)
+                }
+                continue
+            },
+        }
+    }
+}
+
+pub fn on_client(mut s: Server, mut poll: std.sys.Poller, fd: i32, writable: bool, dead: bool) needs { std.sys.Poll, std.sys.Net, std.sys.Clock } {
+    if !s.conns.contains(fd) {
+        return
+    }
+    if dead {
+        hang_up(mut s, mut poll, fd)
+        return
+    }
+    let held = s.conns.remove(fd)
+    let .Some(c) = held else { return }
+    let open = if writable {
+        flush(mut poll, fd, mut c)
+    } else {
+        match read_some(fd, mut c.inbox) {
+            .Moved(_) => {
+                let now_ns = std.time.wall_ns()
+                process_inbox(mut s, mut c, now_ns)
+                if c.responded {
+                    flush(mut poll, fd, mut c)
+                } else {
+                    watch(mut poll, fd, std.sys.Interest.of(.Readable))
+                }
+            },
+            .Blocked => watch(mut poll, fd, std.sys.Interest.of(.Readable)),
+            _ => false,
+        }
+    }
+    if open {
+        s.conns.insert(fd, move c)
+    } else {
+        std.sys.Poll.deregister(mut poll, fd) ?? ()
+        close_fd(fd)
+    }
+}
+
+pub fn run(listener: i32, mut poll: std.sys.Poller, mut s: Server) -> std.sys.IoError needs { std.sys.Poll, std.sys.Net, std.sys.Clock } {
+    let watched = watch_token(mut poll, listener, LISTENER, std.sys.Interest.of(.Readable))
+    if !watched {
+        return std.sys.io(std.sys.IoKind.Invalid, "listener")
+    }
+    let ready = Vec.with_capacity(std.sys.POLL_BATCH)
+    loop {
+        let failed: Option<std.sys.IoError> = try {
+            let _ = std.sys.Poll.wait(mut poll, mut ready, .None)?
+            for i in 0..ready.len() {
+                let ev = ready[i]
+                if ev.token.raw == LISTENER {
+                    accept_all(mut s, mut poll, listener)
+                } else {
+                    on_client(mut s, mut poll, (ev.token.raw - 1).to_i32(), ev.writable, ev.hangup || ev.error)
+                }
+            }
+            .None
+        } catch {
+            err => .Some(err),
+        }
+        match failed {
+            .Some(value) => break value,
+            .None => continue,
+        }
+    }
+}
+
+pub fn serve(host_bits: u32, port: u16) needs { std.sys.Poll, std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(host_bits), port)
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true })?
+    let blocked: Option<std.sys.IoError> = try {
+        std.sys.Net.set_nonblocking(listener, true)?
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    let raw = std.os.into_raw(move listener)
+    if blocked is .Some(value) {
+        close_fd(raw)
+        fail value
+    }
+    let poll: Option<std.sys.Poller> = try {
+        .Some(std.sys.Poll.open()?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => .None,
+    }
+    match poll {
+        .None => {
+            close_fd(raw)
+            fail std.sys.io(std.sys.IoKind.Invalid, "poll")
+        },
+        .Some(queue) => {
+            let q = queue
+            let state = Server.new()
+            let stopped = run(raw, mut q, mut state)
+            std.sys.Poll.close(mut q) ?? ()
+            close_fd(raw)
+            fail stopped
+        },
+    }
+}
+
+pub fn env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(value) => if value.len() > 0 { value } else { fallback.clone() },
+        .None => fallback.clone(),
+    }
+}
+
+pub fn configured_port() -> u64 needs { std.sys.Env } {
+    let env_port = std.sys.Env.var("FILES_PORT")
+    let text = match env_port {
+        .Some(value) => value,
+        .None => match std.sys.Env.var("PORT") {
+            .Some(v) => v,
+            .None => DEFAULT_PORT.clone(),
+        },
+    }
+    let n = try { std.num.parse_u64(text.trim())? } catch {
+        std.Malformed { .. } => 0,
+        std.Overflow {} => 0,
+    }
+    if n == 0 || n > 65535 { 0 } else { n }
+}
+
+pub fn configured_host() -> u32 needs { std.sys.Env } {
+    let text = env_or("FILES_HOST", "127.0.0.1")
+    let ip = try { std.sys.Ipv4Addr.parse(text.trim())? } catch {
+        std.Malformed { .. } => std.sys.Ipv4Addr.from_bits(LOOPBACK),
+    }
+    std.sys.Ipv4Addr.bits(ip)
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Net, std.sys.Clock } {
+    let port = configured_port()
+    if port == 0 {
+        std.sys.Stdio.eprintln("files: FILES_PORT must be 1 to 65535")
+        return 1
+    }
+    let host = configured_host()
+    let bind_error: Option<std.sys.IoError> = try {
+        let _ = serve(host, port.to_u16())?
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    match bind_error {
+        .Some(err) => {
+            std.sys.Stdio.eprintln("files: $err")
+            return 1
+        },
+        .None => {
+            std.sys.Stdio.eprintln("files: stopped")
+            return 1
+        },
+    }
+}

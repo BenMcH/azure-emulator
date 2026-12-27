@@ -1,0 +1,1087 @@
+namespace servicebus
+
+// Minimal AMQP 1.0 value codec used by the in-memory Service Bus emulator.
+// It covers the type constructors emitted by azure-servicebus / pyamqp and
+// enough of the spec for interoperability with other AMQP 1.0 clients.
+
+enum Val {
+    Null
+    Bool(bool)
+    Ubyte(u8)
+    Byte(i8)
+    Ushort(u16)
+    Short(i16)
+    Uint(u32)
+    Int(i32)
+    Ulong(u64)
+    Long(i64)
+    Float(f32)
+    Double(f64)
+    Timestamp(i64)
+    Uuid(Vec<u8>)
+    Binary(Vec<u8>)
+    Str(str)
+    Symbol(str)
+    List(Vec<Val>)
+    Map(Vec<(Val, Val)>)
+    Array(Vec<Val>)
+    Described(Val, Val)
+}
+
+struct Parser {
+    d: Vec<u8>
+    p: u64
+}
+
+fn malformed(at: u64) -> std.Malformed {
+    std.Malformed { at: at }
+}
+
+fn Parser.read_u8(mut p: Parser) -> u8 fails { std.Malformed } {
+    if p.p >= p.d.len() { fail malformed(p.p) }
+    let b = p.d[p.p]
+    p.p = p.p + 1u64
+    b
+}
+
+fn Parser.read_u16(mut p: Parser) -> u16 fails { std.Malformed } {
+    let hi = p.read_u8()?
+    let lo = p.read_u8()?
+    (hi.to_u16() << 8u16) | lo.to_u16()
+}
+
+fn Parser.read_u32(mut p: Parser) -> u32 fails { std.Malformed } {
+    let b0 = p.read_u8()?.to_u64()
+    let b1 = p.read_u8()?.to_u64()
+    let b2 = p.read_u8()?.to_u64()
+    let b3 = p.read_u8()?.to_u64()
+    ((b0 << 24u64) | (b1 << 16u64) | (b2 << 8u64) | b3).to_u32()
+}
+
+fn Parser.read_u64(mut p: Parser) -> u64 fails { std.Malformed } {
+    let a = p.read_u32()?.to_u64()
+    let b = p.read_u32()?.to_u64()
+    (a << 32u64) | b
+}
+
+fn Parser.read_i8(mut p: Parser) -> i8 fails { std.Malformed } {
+    let b = p.read_u8()?.to_u64()
+    if b >= 128u64 { (b - 256u64).to_i64().to_i8() } else { b.to_i64().to_i8() }
+}
+
+fn Parser.read_i16(mut p: Parser) -> i16 fails { std.Malformed } {
+    let hi = p.read_u8()?.to_u64()
+    let lo = p.read_u8()?.to_u64()
+    let u = (hi << 8u64) | lo
+    if u >= 32768u64 { (u - 65536u64).to_i64().to_i16() } else { u.to_i64().to_i16() }
+}
+
+fn Parser.read_i32(mut p: Parser) -> i32 fails { std.Malformed } {
+    let u = p.read_u32()?.to_u64()
+    if u >= 2147483648u64 { (u - 4294967296u64).to_i64().to_i32() } else { u.to_i64().to_i32() }
+}
+
+fn Parser.read_i64(mut p: Parser) -> i64 fails { std.Malformed } {
+    let hi = p.read_u32()?.to_u64()
+    let lo = p.read_u32()?.to_u64()
+    let u = (hi << 32u64) | lo
+    u.to_i64()
+}
+
+fn Parser.take_bytes(mut p: Parser, n: u64) -> Vec<u8> fails { std.Malformed } {
+    if n > p.d.len() - p.p { fail malformed(p.p) }
+    let v = p.d.slice(p.p, p.p + n)
+    p.p = p.p + n
+    v
+}
+
+fn Parser.read_str(mut p: Parser, n: u64) -> str fails { std.Malformed } {
+    let v = p.take_bytes(n)?
+    std.text.from_utf8(v)?
+}
+
+fn Parser.read_symbol_str(mut p: Parser, n: u64) -> str fails { std.Malformed } {
+    let v = p.take_bytes(n)?
+    std.text.from_utf8(v)?
+}
+
+fn Parser.read_list8(mut p: Parser) -> Vec<Val> fails { std.Malformed } {
+    let size = p.read_u8()?.to_u64()
+    let count = p.read_u8()?.to_u64()
+    let _ = size
+    let out = Vec.with_capacity<Val>(count)
+    let i: u64 = 0u64
+    while i < count {
+        let v = p.read_val()?
+        out.push(move v)
+        i = i + 1u64
+    }
+    out
+}
+
+fn Parser.read_list32(mut p: Parser) -> Vec<Val> fails { std.Malformed } {
+    let size = p.read_u32()?.to_u64()
+    let count = p.read_u32()?.to_u64()
+    let _ = size
+    let out = Vec.with_capacity<Val>(count)
+    let i: u64 = 0u64
+    while i < count {
+        let v = p.read_val()?
+        out.push(move v)
+        i = i + 1u64
+    }
+    out
+}
+
+fn Parser.read_map_pairs(mut p: Parser, count: u64) -> Vec<(Val, Val)> fails { std.Malformed } {
+    let out = Vec.with_capacity<(Val, Val)>(count / 2u64)
+    let pairs = count / 2u64
+    let i: u64 = 0u64
+    while i < pairs {
+        let k = p.read_val()?
+        let v = p.read_val()?
+        out.push((move k, move v))
+        i = i + 1u64
+    }
+    out
+}
+
+fn Parser.read_map8(mut p: Parser) -> Vec<(Val, Val)> fails { std.Malformed } {
+    let size = p.read_u8()?.to_u64()
+    let count = p.read_u8()?.to_u64()
+    let _ = size
+    p.read_map_pairs(count)?
+}
+
+fn Parser.read_map32(mut p: Parser) -> Vec<(Val, Val)> fails { std.Malformed } {
+    let size = p.read_u32()?.to_u64()
+    let count = p.read_u32()?.to_u64()
+    let _ = size
+    p.read_map_pairs(count)?
+}
+
+fn Parser.read_array(mut p: Parser, wide: bool) -> Vec<Val> fails { std.Malformed } {
+    let size = if wide { p.read_u32()?.to_u64() } else { p.read_u8()?.to_u64() }
+    let count = if wide { p.read_u32()?.to_u64() } else { p.read_u8()?.to_u64() }
+    let _ = size
+    let out = Vec.with_capacity<Val>(count)
+    if count == 0u64 { return out }
+    let sub = p.read_u8()?
+    // The element constructor is encoded once; values follow without it.
+    let i: u64 = 0u64
+    while i < count {
+        let v = p.read_array_elem(sub)?
+        out.push(move v)
+        i = i + 1u64
+    }
+    out
+}
+
+fn Parser.read_array_elem(mut p: Parser, sub: u8) -> Val fails { std.Malformed } {
+    match sub {
+        0x40u8 => Val.Null,
+        0x41u8 => Val.Bool(true),
+        0x42u8 => Val.Bool(false),
+        0x56u8 => Val.Bool(p.read_u8()? != 0u8),
+        0x50u8 => Val.Ubyte(p.read_u8()?),
+        0x51u8 => Val.Byte(p.read_i8()?),
+        0x60u8 => Val.Ushort(p.read_u16()?),
+        0x61u8 => Val.Short(p.read_i16()?),
+        0x52u8 => Val.Uint(p.read_u8()?.to_u32()),
+        0x70u8 => Val.Uint(p.read_u32()?),
+        0x54u8 => Val.Int(p.read_i8()?.to_i32()),
+        0x71u8 => Val.Int(p.read_i32()?),
+        0x43u8 => Val.Uint(0u32),
+        0x53u8 => Val.Ulong(p.read_u8()?.to_u64()),
+        0x80u8 => Val.Ulong(p.read_u64()?),
+        0x55u8 => Val.Long(p.read_i8()?.to_i64()),
+        0x81u8 => Val.Long(p.read_i64()?),
+        0x44u8 => Val.Ulong(0u64),
+        0xA0u8 => Val.Binary(p.take_bytes(p.read_u8()?.to_u64())?),
+        0xB0u8 => Val.Binary(p.take_bytes(p.read_u32()?.to_u64())?),
+        0xA1u8 => Val.Str(p.read_str(p.read_u8()?.to_u64())?),
+        0xB1u8 => Val.Str(p.read_str(p.read_u32()?.to_u64())?),
+        0xA3u8 => Val.Symbol(p.read_symbol_str(p.read_u8()?.to_u64())?),
+        0xB3u8 => Val.Symbol(p.read_symbol_str(p.read_u32()?.to_u64())?),
+        0x98u8 => Val.Uuid(p.take_bytes(16u64)?),
+        0x83u8 => Val.Timestamp(p.read_i64()?),
+        0x82u8 => Val.Double(0.0f64),
+        0x72u8 => Val.Float(0.0f32),
+        _ => { fail malformed(p.p) }
+    }
+}
+
+fn Parser.read_val(mut p: Parser) -> Val fails { std.Malformed } {
+    let c = p.read_u8()?
+    match c {
+        0x00u8 => {
+            let d = p.read_val()?
+            let v = p.read_val()?
+            Val.Described(move d, move v)
+        }
+        0x40u8 => Val.Null,
+        0x41u8 => Val.Bool(true),
+        0x42u8 => Val.Bool(false),
+        0x56u8 => Val.Bool(p.read_u8()? != 0u8),
+        0x50u8 => Val.Ubyte(p.read_u8()?),
+        0x51u8 => Val.Byte(p.read_i8()?),
+        0x60u8 => Val.Ushort(p.read_u16()?),
+        0x61u8 => Val.Short(p.read_i16()?),
+        0x52u8 => Val.Uint(p.read_u8()?.to_u32()),
+        0x70u8 => Val.Uint(p.read_u32()?),
+        0x54u8 => Val.Int(p.read_i8()?.to_i32()),
+        0x71u8 => Val.Int(p.read_i32()?),
+        0x43u8 => Val.Uint(0u32),
+        0x53u8 => Val.Ulong(p.read_u8()?.to_u64()),
+        0x80u8 => Val.Ulong(p.read_u64()?),
+        0x55u8 => Val.Long(p.read_i8()?.to_i64()),
+        0x81u8 => Val.Long(p.read_i64()?),
+        0x44u8 => Val.Ulong(0u64),
+        0x72u8 => Val.Float(0.0f32),
+        0x82u8 => Val.Double(0.0f64),
+        0x83u8 => Val.Timestamp(p.read_i64()?),
+        0x98u8 => Val.Uuid(p.take_bytes(16u64)?),
+        0xA0u8 => Val.Binary(p.take_bytes(p.read_u8()?.to_u64())?),
+        0xB0u8 => Val.Binary(p.take_bytes(p.read_u32()?.to_u64())?),
+        0xA1u8 => Val.Str(p.read_str(p.read_u8()?.to_u64())?),
+        0xB1u8 => Val.Str(p.read_str(p.read_u32()?.to_u64())?),
+        0xA3u8 => Val.Symbol(p.read_symbol_str(p.read_u8()?.to_u64())?),
+        0xB3u8 => Val.Symbol(p.read_symbol_str(p.read_u32()?.to_u64())?),
+        0x45u8 => Val.List(Vec.new<Val>()),
+        0xC0u8 => Val.List(p.read_list8()?),
+        0xD0u8 => Val.List(p.read_list32()?),
+        0xC1u8 => Val.Map(p.read_map8()?),
+        0xD1u8 => Val.Map(p.read_map32()?),
+        0xE0u8 => Val.Array(p.read_array(false)?),
+        0xF0u8 => Val.Array(p.read_array(true)?),
+        0x94u8 => {
+            let _ = p.take_bytes(16u64)?
+            Val.Binary(Vec.new<u8>())
+        }
+        _ => { fail malformed(p.p) }
+    }
+}
+
+// ---- Encoding -------------------------------------------------------------
+
+fn put_u8(mut out: std.bytes.Bytes, v: u8) {
+    out.push_byte(v)
+}
+
+fn put_u16(mut out: std.bytes.Bytes, v: u16) {
+    out.push_u16_be(v)
+}
+
+fn put_u32(mut out: std.bytes.Bytes, v: u32) {
+    out.push_u32_be(v)
+}
+
+fn put_u64(mut out: std.bytes.Bytes, v: u64) {
+    out.push_u64_be(v)
+}
+
+fn enc_uint(mut out: std.bytes.Bytes, v: u32) {
+    if v == 0u32 { out.push_byte(0x43u8) }
+    else if v <= 255u32 { out.push_byte(0x52u8); out.push_byte(v.to_u8()) }
+    else { out.push_byte(0x70u8); out.push_u32_be(v) }
+}
+
+fn enc_ulong(mut out: std.bytes.Bytes, v: u64) {
+    if v == 0u64 { out.push_byte(0x44u8) }
+    else if v <= 255u64 { out.push_byte(0x53u8); out.push_byte(v.to_u8()) }
+    else { out.push_byte(0x80u8); out.push_u64_be(v) }
+}
+
+fn enc_binary(mut out: std.bytes.Bytes, v: Vec<u8>) {
+    if v.len() <= 255u64 {
+        out.push_byte(0xA0u8)
+        out.push_byte(v.len().to_u8())
+    } else {
+        out.push_byte(0xB0u8)
+        out.push_u32_be(v.len().to_u32())
+    }
+    out.push_bytes(v.view_of())
+}
+
+fn enc_str(mut out: std.bytes.Bytes, s: str, small_code: u8, large_code: u8) {
+    let n = s.len()
+    if n <= 255u64 {
+        out.push_byte(small_code)
+        out.push_byte(n.to_u8())
+    } else {
+        out.push_byte(large_code)
+        out.push_u32_be(n.to_u32())
+    }
+    out.push_str(s)
+}
+
+fn enc_list_body(mut out: std.bytes.Bytes, items: Vec<Val>) {
+    let body = std.bytes.Bytes.new()
+    for it in items {
+        enc_val(mut body, it)
+    }
+    let n = items.len()
+    if n <= 255u64 && body.len() <= 255u64 {
+        out.push_byte(0xC0u8)
+        out.push_byte((body.len() + 1u64).to_u8())
+        out.push_byte(n.to_u8())
+    } else {
+        out.push_byte(0xD0u8)
+        out.push_u32_be((body.len() + 4u64).to_u32())
+        out.push_u32_be(n.to_u32())
+    }
+    out.push_bytes(body.view_of())
+}
+
+fn enc_map_body(mut out: std.bytes.Bytes, pairs: Vec<(Val, Val)>) {
+    let body = std.bytes.Bytes.new()
+    for pair in pairs {
+        let k = pair.0
+        let v = pair.1
+        enc_val(mut body, k)
+        enc_val(mut body, v)
+    }
+    let n = pairs.len() * 2u64
+    if n <= 255u64 && body.len() <= 255u64 {
+        out.push_byte(0xC1u8)
+        out.push_byte((body.len() + 1u64).to_u8())
+        out.push_byte(n.to_u8())
+    } else {
+        out.push_byte(0xD1u8)
+        out.push_u32_be((body.len() + 4u64).to_u32())
+        out.push_u32_be(n.to_u32())
+    }
+    out.push_bytes(body.view_of())
+}
+
+fn enc_val(mut out: std.bytes.Bytes, v: Val) {
+    match v {
+        Val.Null => out.push_byte(0x40u8),
+        Val.Bool(b) => {
+            if b { out.push_byte(0x41u8) } else { out.push_byte(0x42u8) }
+        }
+        Val.Ubyte(u) => { out.push_byte(0x50u8); out.push_byte(u) }
+        Val.Byte(i) => { out.push_byte(0x51u8); out.push_byte((i.to_i64() + 256i64).to_u64().to_u8()) }
+        Val.Ushort(u) => { out.push_byte(0x60u8); out.push_u16_be(u) }
+        Val.Short(i) => {
+            out.push_byte(0x61u8)
+            let x = if i < 0i16 { i.to_i64() + 65536i64 } else { i.to_i64() }
+            out.push_u16_be(x.to_u64().to_u16())
+        }
+        Val.Uint(u) => enc_uint(mut out, u),
+        Val.Int(i) => {
+            if i >= -128i32 && i <= 127i32 {
+                out.push_byte(0x54u8)
+                let x = if i < 0i32 { i.to_i64() + 256i64 } else { i.to_i64() }
+                out.push_byte(x.to_u64().to_u8())
+            } else {
+                out.push_byte(0x71u8)
+                let x = if i < 0i32 { i.to_i64() + 4294967296i64 } else { i.to_i64() }
+                out.push_u32_be(x.to_u64().to_u32())
+            }
+        }
+        Val.Ulong(u) => enc_ulong(mut out, u),
+        Val.Long(i) => {
+            if i >= -128i64 && i <= 127i64 {
+                out.push_byte(0x55u8)
+                let x = if i < 0i64 { i + 256i64 } else { i }
+                out.push_byte(x.to_u64().to_u8())
+            } else {
+                out.push_byte(0x81u8)
+                let x = if i < 0i64 { (i + 9223372036854775807i64) + 1i64 } else { i }
+                out.push_u64_be(x.to_u64())
+            }
+        }
+        Val.Float(_) => { out.push_byte(0x40u8) }
+        Val.Double(_) => { out.push_byte(0x40u8) }
+        Val.Timestamp(t) => { out.push_byte(0x83u8); out.push_u64_be(t.to_u64()) }
+        Val.Uuid(u) => {
+            out.push_byte(0x98u8)
+            out.push_bytes(u.view_of())
+        }
+        Val.Binary(b) => enc_binary(mut out, b),
+        Val.Str(s) => enc_str(mut out, s, 0xA1u8, 0xB1u8),
+        Val.Symbol(s) => enc_str(mut out, s, 0xA3u8, 0xB3u8),
+        Val.List(items) => enc_list_body(mut out, items),
+        Val.Map(pairs) => enc_map_body(mut out, pairs),
+        Val.Array(items) => enc_array(mut out, items),
+        Val.Described(d, inner) => {
+            out.push_byte(0x00u8)
+            enc_val(mut out, d)
+            enc_val(mut out, inner)
+        }
+    }
+}
+
+fn enc_array(mut out: std.bytes.Bytes, items: Vec<Val>) {
+    if items.is_empty() {
+        out.push_byte(0xE0u8)
+        out.push_byte(1u8)
+        out.push_byte(0u8)
+        return
+    }
+    // Only symbol/string arrays are needed by this emulator.
+    let first = items[0]
+    let code: u8 = match first {
+        Val.Symbol(_) => 0xA3u8,
+        Val.Str(_) => 0xA1u8,
+        _ => 0xA1u8,
+    }
+    let body = std.bytes.Bytes.new()
+    for it in items {
+        match it {
+            Val.Symbol(s) => {
+                body.push_byte(s.len().to_u8())
+                body.push_str(s)
+            }
+            Val.Str(s) => {
+                body.push_byte(s.len().to_u8())
+                body.push_str(s)
+            }
+            _ => {}
+        }
+    }
+    let count = items.len()
+    if count <= 255u64 && body.len() + 2u64 <= 255u64 {
+        out.push_byte(0xE0u8)
+        out.push_byte((body.len() + 1u64).to_u8())
+        out.push_byte(count.to_u8())
+        out.push_byte(code)
+    } else {
+        out.push_byte(0xF0u8)
+        out.push_u32_be((body.len() + 5u64).to_u32())
+        out.push_u32_be(count.to_u32())
+        out.push_byte(code)
+    }
+    out.push_bytes(body.view_of())
+}
+
+// ---- Frame helpers --------------------------------------------------------
+
+struct Frame {
+    value: Val
+    payload: Vec<u8>
+}
+
+fn decode_val_body(d: Vec<u8>) -> Frame fails { std.Malformed } {
+    let p = Parser { d: d.clone(), p: 0u64 }
+    let v = p.read_val()?
+    let payload = if p.p < p.d.len() { p.d.slice(p.p, p.d.len()) } else { Vec.new<u8>() }
+    Frame { value: move v, payload: move payload }
+}
+
+fn encode_performative(code: u64, fields: Vec<Val>, payload: Vec<u8>, channel: u16, sasl: bool) -> Vec<u8> {
+    let body = std.bytes.Bytes.new()
+    body.push_byte(0x00u8)
+    enc_ulong(mut body, code)
+    enc_list_body(mut body, fields)
+    if !payload.is_empty() {
+        body.push_bytes(payload.view_of())
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_u32_be((body.len() + 8u64).to_u32())
+    out.push_byte(2u8)
+    out.push_byte(if sasl { 1u8 } else { 0u8 })
+    out.push_u16_be(channel)
+    out.push_bytes(body.view_of())
+    out.into_vec()
+}
+
+fn described_code(v: Val) -> Option<u64> {
+    match v {
+        Val.Described(d, _) => {
+            match d {
+                Val.Ulong(u) => Option.Some(u),
+                Val.Uint(u) => Option.Some(u.to_u64()),
+                _ => Option.None,
+            }
+        }
+        _ => Option.None,
+    }
+}
+
+fn described_inner(v: Val) -> Option<Val> {
+    match v {
+        Val.Described(_, inner) => Option.Some(inner.clone()),
+        _ => Option.None,
+    }
+}
+
+fn val_as_u64(v: Val) -> Option<u64> {
+    match v {
+        Val.Ubyte(u) => Option.Some(u.to_u64()),
+        Val.Ushort(u) => Option.Some(u.to_u64()),
+        Val.Uint(u) => Option.Some(u.to_u64()),
+        Val.Ulong(u) => Option.Some(u),
+        Val.Int(i) => { if i >= 0i32 { Option.Some(i.to_u64()) } else { Option.None } }
+        Val.Long(i) => { if i >= 0i64 { Option.Some(i.to_u64()) } else { Option.None } }
+        _ => Option.None,
+    }
+}
+
+fn val_as_bool(v: Val) -> bool {
+    match v {
+        Val.Bool(b) => b,
+        _ => false,
+    }
+}
+
+fn val_as_str(v: Val) -> Option<str> {
+    match v {
+        Val.Str(s) => Option.Some(s.clone()),
+        Val.Symbol(s) => Option.Some(s.clone()),
+        _ => Option.None,
+    }
+}
+
+fn val_as_bytes(v: Val) -> Option<Vec<u8>> {
+    match v {
+        Val.Binary(b) => Option.Some(b.clone()),
+        Val.Uuid(b) => Option.Some(b.clone()),
+        Val.Str(s) => Option.Some(std.bytes.of_str(s)),
+        Val.Symbol(s) => Option.Some(std.bytes.of_str(s)),
+        _ => Option.None,
+    }
+}
+
+fn list_get(v: Val, idx: u64) -> Val {
+    match v {
+        Val.List(items) => {
+            if idx < items.len() { items[idx].clone() } else { Val.Null }
+        }
+        _ => Val.Null,
+    }
+}
+
+fn map_get(v: Val, key: str) -> Option<Val> {
+    match v {
+        Val.Map(pairs) => {
+            let kb = std.bytes.of_str(key)
+            for pair in pairs {
+                let hit = match pair.0 {
+                    Val.Str(s) => s == key,
+                    Val.Symbol(s) => s == key,
+                    Val.Binary(b) => b == kb,
+                    _ => false,
+                }
+                if hit { return Option.Some(pair.1.clone()) }
+            }
+            Option.None
+        }
+        _ => Option.None,
+    }
+}
+
+// ---- Message payload helpers ---------------------------------------------
+
+struct MsgSections {
+    header: Option<Val>
+    message_annotations: Option<Val>
+    properties: Option<Val>
+    app_properties: Option<Val>
+    value: Option<Val>
+    raw: Vec<u8>
+}
+
+fn parse_sections(raw: Vec<u8>) -> MsgSections fails { std.Malformed } {
+    let p = Parser { d: raw.clone(), p: 0u64 }
+    let hdr: Option<Val> = Option.None
+    let ann: Option<Val> = Option.None
+    let props: Option<Val> = Option.None
+    let app: Option<Val> = Option.None
+    let val: Option<Val> = Option.None
+    while p.p < p.d.len() {
+        let v = p.read_val()?
+        match v {
+            Val.Described(d, inner) => {
+                let code = match d {
+                    Val.Ulong(u) => u,
+                    Val.Uint(u) => u.to_u64(),
+                    _ => 0u64,
+                }
+                match code {
+                    0x70u64 => hdr = Option.Some(inner),
+                    0x72u64 => ann = Option.Some(inner),
+                    0x73u64 => props = Option.Some(inner),
+                    0x74u64 => app = Option.Some(inner),
+                    0x77u64 => val = Option.Some(inner),
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    MsgSections {
+        header: hdr,
+        message_annotations: ann,
+        properties: props,
+        app_properties: app,
+        value: val,
+        raw: raw.clone(),
+    }
+}
+
+fn sec_message_id(s: MsgSections) -> Val {
+    match s.properties {
+        Option.Some(p) => list_get(p, 0u64),
+        Option.None => Val.Null,
+    }
+}
+
+fn sec_correlation_id(s: MsgSections) -> Val {
+    match s.properties {
+        Option.Some(p) => list_get(p, 5u64),
+        Option.None => Val.Null,
+    }
+}
+
+fn sec_app(s: MsgSections, key: str) -> Option<Val> {
+    match s.app_properties {
+        Option.Some(m) => map_get(m, key),
+        Option.None => Option.None,
+    }
+}
+
+fn sec_value_field(s: MsgSections, key: str) -> Option<Val> {
+    match s.value {
+        Option.Some(m) => map_get(m, key),
+        Option.None => Option.None,
+    }
+}
+
+fn build_properties_list(correlation: Val) -> Val {
+    let fields = Vec.with_capacity<Val>(13u64)
+    fields.push(Val.Null)
+    fields.push(Val.Null)
+    fields.push(Val.Null)
+    fields.push(Val.Null)
+    fields.push(Val.Null)
+    fields.push(correlation.clone())
+    fields.push(Val.Null)
+    fields.push(Val.Null)
+    fields.push(Val.Null)
+    fields.push(Val.Null)
+    fields.push(Val.Null)
+    fields.push(Val.Null)
+    fields.push(Val.Null)
+    Val.List(fields)
+}
+
+fn build_response_message(correlation: Val, status: i32, desc: str, value: Val) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    // properties section
+    out.push_byte(0x00u8)
+    enc_ulong(mut out, 0x73u64)
+    enc_val(mut out, build_properties_list(correlation))
+    // application-properties section
+    let pairs = Vec.new<(Val, Val)>()
+    pairs.push((Val.Str("status-code"), Val.Int(status)))
+    pairs.push((Val.Str("status-description"), Val.Str(desc.clone())))
+    pairs.push((Val.Str("statusCode"), Val.Int(status)))
+    pairs.push((Val.Str("statusDescription"), Val.Str(desc.clone())))
+    out.push_byte(0x00u8)
+    enc_ulong(mut out, 0x74u64)
+    enc_val(mut out, Val.Map(move pairs))
+    // value section (AMQP body)
+    out.push_byte(0x00u8)
+    enc_ulong(mut out, 0x77u64)
+    enc_val(mut out, value)
+    out.into_vec()
+}
+
+fn build_error_response(correlation: Val, status: i32, desc: str, condition: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0x00u8)
+    enc_ulong(mut out, 0x73u64)
+    enc_val(mut out, build_properties_list(correlation))
+    let pairs = Vec.new<(Val, Val)>()
+    pairs.push((Val.Str("status-code"), Val.Int(status)))
+    pairs.push((Val.Str("status-description"), Val.Str(desc.clone())))
+    pairs.push((Val.Str("statusCode"), Val.Int(status)))
+    pairs.push((Val.Str("statusDescription"), Val.Str(desc.clone())))
+    pairs.push((Val.Str("error-condition"), Val.Str(condition.clone())))
+    pairs.push((Val.Str("errorCondition"), Val.Str(condition.clone())))
+    out.push_byte(0x00u8)
+    enc_ulong(mut out, 0x74u64)
+    enc_val(mut out, Val.Map(move pairs))
+    out.push_byte(0x00u8)
+    enc_ulong(mut out, 0x77u64)
+    enc_val(mut out, Val.Null)
+    out.into_vec()
+}
+
+fn make_bytes_16(seed: u64) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(16u64)
+    out.push_u64_be(seed)
+    out.push_u64_be(seed ^ 0x9e3779b97f4a7c15u64)
+    out
+}
+
+struct RawSection {
+    code: u64
+    raw: Vec<u8>
+    value: Val
+}
+
+fn parse_raw_sections(d: Vec<u8>) -> Vec<RawSection> fails { std.Malformed } {
+    let p = Parser { d: d.clone(), p: 0u64 }
+    let out = Vec.new<RawSection>()
+    while p.p < p.d.len() {
+        let start = p.p
+        let v = p.read_val()?
+        let raw = p.d.slice(start, p.p)
+        match v {
+            Val.Described(desc, inner) => {
+                let code = match desc {
+                    Val.Ulong(u) => u,
+                    Val.Uint(u) => u.to_u64(),
+                    _ => 0u64,
+                }
+                out.push(RawSection { code: code, raw: raw, value: inner })
+            }
+            other => {
+                out.push(RawSection { code: 0u64, raw: raw, value: other })
+            }
+        }
+    }
+    out
+}
+
+fn is_broker_annotation(k: str) -> bool {
+    k == "x-opt-sequence-number"
+        || k == "x-opt-enqueued-time"
+        || k == "x-opt-locked-until"
+        || k == "x-opt-enqueue-sequence-number"
+}
+
+fn rewrite_message_inner(raw: Vec<u8>, add_broker: bool, seq: u64, enqueued_ms: i64, locked_until_ms: i64, delivery_count: u32, extra_app: Vec<(Val, Val)>) -> Vec<u8> fails { std.Malformed } {
+    let sections = parse_raw_sections(raw.clone())?
+    let header_fields: Option<Val> = Option.None
+    let ann_existing = Vec.new<(Val, Val)>()
+    let app_existing = Vec.new<(Val, Val)>()
+    let i = 0u64
+    while i < sections.len() {
+        let code = sections[i].code
+        if code == 0x70u64 {
+            header_fields = Option.Some(sections[i].value.clone())
+        } else if code == 0x72u64 {
+            match sections[i].value.clone() {
+                Val.Map(pairs) => {
+                    for p in move pairs {
+                        ann_existing.push(p)
+                    }
+                }
+                _ => {}
+            }
+        } else if code == 0x74u64 {
+            match sections[i].value.clone() {
+                Val.Map(pairs) => {
+                    for p in move pairs {
+                        app_existing.push(p)
+                    }
+                }
+                _ => {}
+            }
+        }
+        i += 1u64
+    }
+    let had_header = header_fields.is_some()
+    let header_out: Option<Val> = Option.None
+    if add_broker {
+        match header_fields.clone() {
+            Option.Some(h) => {
+                match h {
+                    Val.List(items) => {
+                        let fields = items
+                        while fields.len() < 5u64 {
+                            fields.push(Val.Null)
+                        }
+                        fields[4] = Val.Uint(delivery_count)
+                        header_out = Option.Some(Val.Described(Val.Ulong(0x70u64), Val.List(move fields)))
+                    }
+                    _ => {}
+                }
+            }
+            Option.None => {
+                let fields = Vec.new<Val>()
+                fields.push(Val.Null)
+                fields.push(Val.Null)
+                fields.push(Val.Null)
+                fields.push(Val.Null)
+                fields.push(Val.Uint(delivery_count))
+                header_out = Option.Some(Val.Described(Val.Ulong(0x70u64), Val.List(move fields)))
+            }
+        }
+    }
+    let ann_out: Option<Val> = Option.None
+    if add_broker {
+        let pairs = Vec.new<(Val, Val)>()
+        for p in move ann_existing {
+            let k = val_text(p.0.clone())
+            if !is_broker_annotation(k) {
+                pairs.push(p)
+            }
+        }
+        pairs.push((Val.Symbol("x-opt-sequence-number"), Val.Long(seq.to_i64())))
+        pairs.push((Val.Symbol("x-opt-enqueued-time"), Val.Timestamp(enqueued_ms)))
+        if locked_until_ms > 0i64 {
+            pairs.push((Val.Symbol("x-opt-locked-until"), Val.Timestamp(locked_until_ms)))
+        }
+        ann_out = Option.Some(Val.Described(Val.Ulong(0x72u64), Val.Map(move pairs)))
+    }
+    let rewrite_app = extra_app.len() > 0u64
+    let app_out: Option<Val> = Option.None
+    if rewrite_app {
+        let pairs = Vec.new<(Val, Val)>()
+        for p in move app_existing {
+            pairs.push(p)
+        }
+        for e in extra_app {
+            pairs.push(e.clone())
+        }
+        app_out = Option.Some(Val.Described(Val.Ulong(0x74u64), Val.Map(move pairs)))
+    }
+    let out = std.bytes.Bytes.new()
+    let header_written = false
+    if add_broker && !had_header && header_out.is_some() {
+        match header_out.clone() {
+            Option.Some(hv) => {
+                enc_val(mut out, hv)
+                header_written = true
+            }
+            Option.None => {}
+        }
+    }
+    let ann_written = false
+    let app_written = false
+    let j = 0u64
+    while j < sections.len() {
+        let code = sections[j].code
+        if add_broker && code == 0x70u64 && header_out.is_some() {
+            if !header_written {
+                match header_out.clone() {
+                    Option.Some(hv) => {
+                        enc_val(mut out, hv)
+                        header_written = true
+                    }
+                    Option.None => {}
+                }
+            }
+        } else if add_broker && code == 0x72u64 && ann_out.is_some() {
+            if !ann_written {
+                match ann_out.clone() {
+                    Option.Some(av) => {
+                        enc_val(mut out, av)
+                        ann_written = true
+                    }
+                    Option.None => {}
+                }
+            }
+        } else if rewrite_app && code == 0x74u64 && app_out.is_some() {
+            if !app_written {
+                match app_out.clone() {
+                    Option.Some(apv) => {
+                        enc_val(mut out, apv)
+                        app_written = true
+                    }
+                    Option.None => {}
+                }
+            }
+        } else {
+            out.push_bytes(sections[j].raw.view_of())
+        }
+        j += 1u64
+    }
+    if add_broker && !ann_written && ann_out.is_some() {
+        match ann_out.clone() {
+            Option.Some(av) => {
+                enc_val(mut out, av)
+            }
+            Option.None => {}
+        }
+    }
+    if rewrite_app && !app_written && app_out.is_some() {
+        match app_out.clone() {
+            Option.Some(apv) => {
+                enc_val(mut out, apv)
+            }
+            Option.None => {}
+        }
+    }
+    out.into_vec()
+}
+
+fn rewrite_message(raw: Vec<u8>, add_broker: bool, seq: u64, enqueued_ms: i64, locked_until_ms: i64, delivery_count: u32, extra_app: Vec<(Val, Val)>) -> Vec<u8> {
+    let built = try { rewrite_message_inner(raw.clone(), add_broker, seq, enqueued_ms, locked_until_ms, delivery_count, extra_app)? } catch { _ => Vec.new<u8>() }
+    if built.is_empty() { return raw.clone() }
+    built
+}
+
+// Add broker metadata and delivery-count/header updates to a stored message.
+fn annotate_delivery(raw: Vec<u8>, seq: u64, enqueued_ms: i64, locked_until_ms: i64, delivery_count: u32) -> Vec<u8> {
+    rewrite_message(raw, true, seq, enqueued_ms, locked_until_ms, delivery_count, Vec.new<(Val, Val)>())
+}
+
+fn annotate_payload(raw: Vec<u8>, seq: u64, enqueued_ms: i64, locked_until_ms: i64) -> Vec<u8> {
+    annotate_delivery(raw, seq, enqueued_ms, locked_until_ms, 0u32)
+}
+
+fn annotate_dead_letter(raw: Vec<u8>, reason: str, desc: str) -> Vec<u8> {
+    let extra = Vec.new<(Val, Val)>()
+    if reason != "" {
+        extra.push((Val.Str("DeadLetterReason"), Val.Str(reason.clone())))
+    }
+    if desc != "" {
+        extra.push((Val.Str("DeadLetterErrorDescription"), Val.Str(desc.clone())))
+    }
+    rewrite_message(raw, false, 0u64, 0i64, 0i64, 0u32, extra)
+}
+
+fn val_as_i64(v: Val) -> Option<i64> {
+    match v {
+        Val.Timestamp(t) => Option.Some(t),
+        Val.Long(i) => Option.Some(i),
+        Val.Int(i) => Option.Some(i.to_i64()),
+        Val.Ulong(u) => Option.Some(u.to_i64()),
+        Val.Uint(u) => Option.Some(u.to_i64()),
+        Val.Ubyte(u) => Option.Some(u.to_i64()),
+        Val.Ushort(u) => Option.Some(u.to_i64()),
+        _ => Option.None,
+    }
+}
+
+// Absolute expiry deadline in unix ms (0 means the message never expires).
+fn message_expiry_ms(raw: Vec<u8>, now_ms: i64) -> i64 {
+    let sec_opt: Option<MsgSections> = try { Option.Some(parse_sections(raw.clone())?) } catch { _ => Option.None }
+    match sec_opt {
+        Option.None => 0i64,
+        Option.Some(sec) => {
+            match sec.header {
+                Option.Some(h) => {
+                    match val_as_u64(list_get(h, 2u64)) {
+                        Option.Some(ttl) => {
+                            if ttl > 0u64 && ttl != 922337203685477u64 {
+                                return now_ms + ttl.to_i64()
+                            }
+                        }
+                        Option.None => {}
+                    }
+                }
+                Option.None => {}
+            }
+            match sec.properties {
+                Option.Some(p) => {
+                    match val_as_i64(list_get(p, 8u64)) {
+                        Option.Some(abs) => {
+                            if abs > 0i64 { return abs }
+                        }
+                        Option.None => {}
+                    }
+                }
+                Option.None => {}
+            }
+            0i64
+        }
+    }
+}
+
+fn split_batch(raw: Vec<u8>) -> Vec<Vec<u8>> {
+    let out = Vec.new<Vec<u8>>()
+    let parsed = try { split_batch_inner(raw.clone())? } catch { _ => Vec.new<Vec<u8>>() }
+    if parsed.is_empty() {
+        out.push(raw.clone())
+    } else {
+        for item in move parsed {
+            out.push(move item)
+        }
+    }
+    out
+}
+
+fn split_batch_inner(raw: Vec<u8>) -> Vec<Vec<u8>> fails { std.Malformed } {
+    let p = Parser { d: raw.clone(), p: 0u64 }
+    let out = Vec.new<Vec<u8>>()
+    while p.p < p.d.len() {
+        let v = p.read_val()?
+        match v {
+            Val.Described(d, inner) => {
+                let code = match d {
+                    Val.Ulong(u) => u,
+                    Val.Uint(u) => u.to_u64(),
+                    _ => 0u64
+                }
+                if code == 0x75u64 {
+                    match inner {
+                        Val.Binary(b) => out.push(b)
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn scheduled_due_ms(raw: Vec<u8>) -> Option<i64> {
+    let sec_opt: Option<MsgSections> = try { Option.Some(parse_sections(raw.clone())?) } catch { _ => Option.None }
+    match sec_opt {
+        Option.None => Option.None,
+        Option.Some(sec) => {
+            match sec.message_annotations {
+                Option.None => Option.None,
+                Option.Some(ann) => {
+                    match map_get(ann, "x-opt-scheduled-enqueue-time") {
+                        Option.None => Option.None,
+                        Option.Some(v) => {
+                            match v {
+                                Val.Timestamp(t) => Option.Some(t)
+                                Val.Long(l) => Option.Some(l)
+                                Val.Int(i) => Option.Some(i.to_i64())
+                                Val.Ulong(u) => Option.Some(u.to_i64())
+                                _ => Option.None
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn annotations_message_state(raw: Vec<u8>) -> Option<i64> {
+    let sec_opt: Option<MsgSections> = try { Option.Some(parse_sections(raw.clone())?) } catch { _ => Option.None }
+    match sec_opt {
+        Option.None => Option.None,
+        Option.Some(sec) => {
+            match sec.message_annotations {
+                Option.None => Option.None,
+                Option.Some(ann) => {
+                    match map_get(ann, "x-opt-message-state") {
+                        Option.None => Option.None,
+                        Option.Some(v) => match v {
+                            Val.Long(l) => Option.Some(l)
+                            Val.Int(i) => Option.Some(i.to_i64())
+                            Val.Ulong(u) => Option.Some(u.to_i64())
+                            Val.Uint(u) => Option.Some(u.to_i64())
+                            _ => Option.None
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn message_group_id(raw: Vec<u8>) -> str {
+    let sec_opt: Option<MsgSections> = try { Option.Some(parse_sections(raw.clone())?) } catch { _ => Option.None }
+    match sec_opt {
+        Option.None => ""
+        Option.Some(sec) => {
+            match sec.properties {
+                Option.Some(p) => val_text(list_get(p, 10u64))
+                Option.None => ""
+            }
+        }
+    }
+}

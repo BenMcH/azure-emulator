@@ -1,0 +1,1048 @@
+namespace queues
+
+/// HTTP header parsed from a request.
+pub struct Header {
+    name: str,
+    value: str,
+}
+
+/// Query string key/value pair.
+pub struct QueryPair {
+    name: str,
+    value: str,
+}
+
+/// Minimal HTTP request used by the queues service.
+pub struct HttpRequest {
+    method: str,
+    path: str,
+    query: Vec<QueryPair>,
+    headers: Vec<Header>,
+    body: str,
+}
+
+/// Minimal HTTP response produced by the queues service.
+pub struct HttpResponse {
+    status: u16,
+    reason: str,
+    content_type: str,
+    body: std.bytes.Bytes,
+    headers: Vec<Header>,
+}
+
+/// Azure Queue Storage XML error.
+pub struct ApiError {
+    status: u16,
+    code: str,
+    message: str,
+}
+
+pub struct Meta {
+    pub name: str,
+    pub value: str,
+}
+
+pub struct MessageRecord {
+    pub id: str,
+    pub text: str,
+    pub inserted_ms: i64,
+    /// 0 means the message never expires.
+    pub expires_ms: i64,
+    pub visible_ms: i64,
+    pub dequeue_count: u64,
+    pub pop_receipt: str,
+}
+
+pub struct QueueRecord {
+    pub account: str,
+    pub name: str,
+    pub metadata: Vec<Meta>,
+    pub messages: Vec<MessageRecord>,
+}
+
+pub struct Store {
+    queues: Vec<QueueRecord>,
+    seq: u64,
+}
+
+pub const DEFAULT_TTL_SECONDS: i64 = 604800
+pub const MAX_VISIBILITY_SECONDS: i64 = 604800
+pub const MAX_MESSAGE_BYTES: u64 = 65536
+pub const INFINITE_EXPIRATION_TEXT: str = "Fri, 31 Dec 9999 23:59:59 GMT"
+pub const API_VERSION: str = "2026-04-06"
+
+pub fn Store.new() -> Store {
+    Store { queues: Vec.new(), seq: 0 }
+}
+
+pub fn api_error(status: u16, code: str, message: str) -> ApiError {
+    ApiError { status: status, code: code.clone(), message: message.clone() }
+}
+
+pub fn queue_not_found() -> ApiError {
+    api_error(404, "QueueNotFound", "The specified queue does not exist.")
+}
+
+pub fn message_not_found() -> ApiError {
+    api_error(404, "MessageNotFound", "The specified message does not exist.")
+}
+
+pub fn queue_already_exists() -> ApiError {
+    api_error(409, "QueueAlreadyExists", "The specified queue already exists.")
+}
+
+pub fn invalid_name() -> ApiError {
+    api_error(400, "InvalidResourceName", "The specified resource name is invalid.")
+}
+
+pub fn bad_query(name: str) -> ApiError {
+    api_error(400, "InvalidQueryParameterValue", "The query parameter '${name}' is invalid.")
+}
+
+pub fn out_of_range(name: str) -> ApiError {
+    api_error(400, "OutOfRangeQueryParameterValue", "The query parameter '${name}' is outside the allowed range.")
+}
+
+pub fn missing_query(name: str) -> ApiError {
+    api_error(400, "MissingRequiredQueryParameter", "The required query parameter '${name}' is missing.")
+}
+
+pub fn pop_receipt_mismatch() -> ApiError {
+    api_error(400, "PopReceiptMismatch", "The pop receipt is invalid or has been superseded.")
+}
+
+pub fn invalid_xml() -> ApiError {
+    api_error(400, "InvalidXmlDocument", "The request body is not a valid XML document.")
+}
+
+pub fn message_too_large() -> ApiError {
+    api_error(400, "MessageTooLarge", "The message exceeds the maximum allowed size of 64 KB.")
+}
+
+pub fn method_not_allowed() -> ApiError {
+    api_error(405, "UnsupportedHttpVerb", "The HTTP method is not supported for this resource.")
+}
+
+pub fn resource_not_found() -> ApiError {
+    api_error(404, "ResourceNotFound", "The requested resource was not found.")
+}
+
+pub fn bad_request(message: str) -> ApiError {
+    api_error(400, "InvalidInput", message)
+}
+
+pub fn valid_queue_name(name: str) -> bool {
+    if name.len() < 3 || name.len() > 63 {
+        return false
+    }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        let lower = c >= 'a' && c <= 'z'
+        let digit = c >= '0' && c <= '9'
+        let hyphen = c == '-'
+        if !(lower || digit || hyphen) {
+            return false
+        }
+    }
+    let first = name.byte(0)
+    let last = name.byte(name.len() - 1)
+    if first == '-' || last == '-' {
+        return false
+    }
+    let i: u64 = 1
+    while i < name.len() {
+        if name.byte(i) == '-' && name.byte(i - 1) == '-' {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+pub fn validate_queue_name(name: str) -> bool fails { ApiError } {
+    if !valid_queue_name(name) {
+        fail invalid_name()
+    }
+    true
+}
+
+pub fn find_queue(s: Store, account: str, name: str) -> Option<u64> {
+    for i in 0..s.queues.len() {
+        let q = s.queues[i]
+        if q.account == account && q.name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn Store.next_token(mut s: Store, prefix: str) -> str {
+    s.seq += 1
+    let out = prefix.clone()
+    std.text.push_hex_u64(mut out, s.seq, 16)
+    out
+}
+
+pub fn Store.create_queue(mut s: Store, account: str, name: str, move metadata: Vec<Meta>) -> bool fails { ApiError } {
+    let _ = validate_queue_name(name)?
+    if find_queue(s, account, name) is .Some(_) {
+        return false
+    }
+    s.queues.push(QueueRecord {
+        account: account.clone(),
+        name: name.clone(),
+        metadata: metadata,
+        messages: Vec.new(),
+    })
+    true
+}
+
+pub fn Store.delete_queue(mut s: Store, account: str, name: str) -> bool fails { ApiError } {
+    let qi = match find_queue(s, account, name) {
+        .Some(value) => value,
+        .None => fail queue_not_found(),
+    }
+    let dropped: bool = try {
+        let _ = s.queues.remove(qi)?
+        true
+    } catch {
+        std.NotFound { .. } => false
+    }
+    let _ = dropped
+    true
+}
+
+pub fn Store.get_queue_index(mut s: Store, account: str, name: str, now_ms: i64) -> u64 fails { ApiError } {
+    let _ = validate_queue_name(name)?
+    match find_queue(s, account, name) {
+        .Some(qi) => {
+            prune_expired(mut s.queues[qi], now_ms)
+            qi
+        },
+        .None => fail queue_not_found(),
+    }
+}
+
+pub fn Store.set_metadata(mut s: Store, account: str, name: str, move metadata: Vec<Meta>) -> bool fails { ApiError } {
+    let qi = match find_queue(s, account, name) {
+        .Some(value) => value,
+        .None => fail queue_not_found(),
+    }
+    s.queues[qi].metadata = metadata
+    true
+}
+
+pub fn prune_expired(mut q: QueueRecord, now_ms: i64) {
+    let i = q.messages.len()
+    while i > 0 {
+        i -= 1
+        let expires = q.messages[i].expires_ms
+        if expires != 0 && now_ms >= expires {
+            let dropped: bool = try {
+                let _ = q.messages.remove(i)?
+                true
+            } catch {
+                std.NotFound { .. } => false
+            }
+            let _ = dropped
+        }
+    }
+}
+
+pub fn meta_from_headers(req: HttpRequest) -> Vec<Meta> fails { ApiError } {
+    let out = Vec.new()
+    for i in 0..req.headers.len() {
+        let h = req.headers[i]
+        if h.name.len() >= 10 && std.text.eq_ignore_ascii_case(h.name[0..10], "x-ms-meta-") {
+            let key = h.name[10..h.name.len()].clone()
+            if key.len() == 0 {
+                fail api_error(400, "InvalidMetadata", "The metadata key must not be empty.")
+            }
+            out.push(Meta { name: key, value: h.value.clone() })
+        }
+    }
+    out
+}
+
+pub fn header_value(req: HttpRequest, name: str) -> str {
+    for i in 0..req.headers.len() {
+        if std.text.eq_ignore_ascii_case(req.headers[i].name, name) {
+            return req.headers[i].value.clone()
+        }
+    }
+    ""
+}
+
+pub fn status_reason(status: u16) -> str {
+    if status == 200 { "OK" }
+    else if status == 201 { "Created" }
+    else if status == 204 { "No Content" }
+    else if status == 400 { "Bad Request" }
+    else if status == 404 { "Not Found" }
+    else if status == 405 { "Method Not Allowed" }
+    else if status == 409 { "Conflict" }
+    else if status == 500 { "Internal Server Error" }
+    else { "OK" }
+}
+
+pub fn empty_body() -> std.bytes.Bytes {
+    std.bytes.Bytes.with_capacity(0)
+}
+
+pub fn header(name: str, value: str) -> Header {
+    Header { name: name.clone(), value: value.clone() }
+}
+
+pub fn response(status: u16, content_type: str, move body: std.bytes.Bytes) -> HttpResponse {
+    HttpResponse {
+        status: status,
+        reason: status_reason(status),
+        content_type: content_type.clone(),
+        body: body,
+        headers: Vec.new(),
+    }
+}
+
+pub fn response_with_headers(status: u16, content_type: str, move body: std.bytes.Bytes, move headers: Vec<Header>) -> HttpResponse {
+    HttpResponse {
+        status: status,
+        reason: status_reason(status),
+        content_type: content_type.clone(),
+        body: body,
+        headers: headers,
+    }
+}
+
+pub fn xml_escape_into(mut out: std.bytes.Bytes, s: str) {
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '&' {
+            out.push_str("&amp;")
+        } else if c == '<' {
+            out.push_str("&lt;")
+        } else if c == '>' {
+            out.push_str("&gt;")
+        } else if c == '\r' {
+            out.push_str("&#13;")
+        } else if c == '"' {
+            out.push_str("&quot;")
+        } else {
+            out.push_byte(c)
+        }
+        i += 1
+    }
+}
+
+pub fn push_utf8_cp(mut out: std.bytes.Bytes, cp: u64) {
+    if cp <= 127 {
+        out.push_byte(cp.to_u8())
+    } else if cp <= 0x7ff {
+        out.push_byte((0xc0 | (cp >> 6)).to_u8())
+        out.push_byte((0x80 | (cp & 63)).to_u8())
+    } else if cp <= 0xffff {
+        out.push_byte((0xe0 | (cp >> 12)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 63)).to_u8())
+        out.push_byte((0x80 | (cp & 63)).to_u8())
+    } else {
+        out.push_byte((0xf0 | (cp >> 18)).to_u8())
+        out.push_byte((0x80 | ((cp >> 12) & 63)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 63)).to_u8())
+        out.push_byte((0x80 | (cp & 63)).to_u8())
+    }
+}
+
+pub fn parse_entity(entity: str) -> Option<u64> {
+    if entity == "amp" { return .Some(38) }
+    if entity == "lt" { return .Some(60) }
+    if entity == "gt" { return .Some(62) }
+    if entity == "quot" { return .Some(34) }
+    if entity == "apos" { return .Some(39) }
+    if entity.len() > 1 && entity.byte(0) == '#' {
+        if entity.len() > 2 && (entity.byte(1) == 'x' || entity.byte(1) == 'X') {
+            let n = try { std.num.parse_u64(entity[2..entity.len()])? } catch {
+                std.Malformed { .. } => return .None,
+                std.Overflow {} => return .None,
+            }
+            return .Some(n)
+        }
+        let n = try { std.num.parse_u64(entity[1..entity.len()])? } catch {
+            std.Malformed { .. } => return .None,
+            std.Overflow {} => return .None,
+        }
+        return .Some(n)
+    }
+    .None
+}
+
+pub fn xml_unescape(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '&' {
+            let semi: u64 = s.len()
+            let j = i + 1
+            while j < s.len() && j <= i + 12 {
+                if s.byte(j) == ';' {
+                    semi = j
+                    break
+                }
+                j += 1
+            }
+            if semi < s.len() {
+                let entity = s[i + 1..semi]
+                match parse_entity(entity) {
+                    .Some(cp) => {
+                        push_utf8_cp(mut out, cp)
+                        i = semi + 1
+                        continue
+                    },
+                    .None => {},
+                }
+            }
+        }
+        out.push_byte(c)
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn extract_message_text(body: str) -> Option<str> fails { ApiError } {
+    let idx = try { body.find("<MessageText")? } catch { std.NotFound {} => return .None }
+    let gt_rel = try { body[idx..body.len()].find(">")? } catch { std.NotFound {} => fail invalid_xml() }
+    let gt = idx + gt_rel
+    let prefix = body[idx..gt]
+    let self_close = prefix.contains("/")
+    if self_close {
+        return .Some("")
+    }
+    let start = gt + 1
+    let close_rel = try { body[start..body.len()].find("</MessageText>")? } catch { std.NotFound {} => fail invalid_xml() }
+    let close = start + close_rel
+    let raw = body[start..close]
+    .Some(xml_unescape(raw))
+}
+
+pub fn format_rfc7231(ms: i64) -> str {
+    let secs = if ms < 0 { 0 } else { ms / 1000 }
+    let ts = std.time.Timestamp { ns: secs * 1_000_000_000 }
+    let dt = std.time.utc(ts)
+    std.time.format_civil(dt, "%a, %d %b %Y %H:%M:%S GMT")
+}
+
+pub fn expiration_text(expires_ms: i64) -> str {
+    if expires_ms == 0 {
+        INFINITE_EXPIRATION_TEXT.clone()
+    } else {
+        format_rfc7231(expires_ms)
+    }
+}
+
+pub fn push_xml_text(mut out: std.bytes.Bytes, s: str) {
+    xml_escape_into(mut out, s)
+}
+
+pub fn xml_escape_new(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 8)
+    xml_escape_into(mut out, s)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn render_error(err: ApiError) -> HttpResponse {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("<?xml version=\"1.0\" encoding=\"utf-8\"?><Error><Code>")
+    xml_escape_into(mut out, err.code)
+    out.push_str("</Code><Message>")
+    xml_escape_into(mut out, err.message)
+    out.push_str("</Message></Error>")
+    let headers = Vec.new()
+    headers.push(header("x-ms-error-code", err.code))
+    response_with_headers(err.status, "application/xml", move out, move headers)
+}
+
+pub fn render_http_response(resp: HttpResponse, head: bool, now_ms: i64, seq: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(512 + resp.body.len())
+    out.push_str("HTTP/1.1 ")
+    out.push_str(std.text.show(resp.status.to_u64()))
+    out.push_str(" ")
+    out.push_str(resp.reason)
+    out.push_str("\r\n")
+    if resp.content_type.len() > 0 {
+        out.push_str("Content-Type: ")
+        out.push_str(resp.content_type)
+        out.push_str("\r\n")
+    }
+    out.push_str("Content-Length: ")
+    out.push_str(std.text.show(resp.body.len()))
+    out.push_str("\r\n")
+    out.push_str("Date: ")
+    out.push_str(format_rfc7231(now_ms))
+    out.push_str("\r\n")
+    out.push_str("x-ms-version: ")
+    out.push_str(API_VERSION)
+    out.push_str("\r\n")
+    out.push_str("x-ms-request-id: ")
+    out.push_str(std.text.show(seq))
+    out.push_str("\r\n")
+    for i in 0..resp.headers.len() {
+        out.push_str(resp.headers[i].name)
+        out.push_str(": ")
+        out.push_str(resp.headers[i].value)
+        out.push_str("\r\n")
+    }
+    out.push_str("Connection: close\r\n\r\n")
+    if !head && resp.body.len() > 0 {
+        out.push_bytes(resp.body.view_of())
+    }
+    out
+}
+
+pub fn query_find(pairs: Vec<QueryPair>, name: str) -> Option<str> {
+    for i in 0..pairs.len() {
+        if std.text.eq_ignore_ascii_case(pairs[i].name, name) {
+            return .Some(pairs[i].value.clone())
+        }
+    }
+    .None
+}
+
+pub fn query_has(pairs: Vec<QueryPair>, name: str) -> bool {
+    query_find(pairs, name).is_some()
+}
+
+pub fn query_u64_opt(pairs: Vec<QueryPair>, name: str) -> Option<u64> fails { ApiError } {
+    match query_find(pairs, name) {
+        .None => .None,
+        .Some(value) => {
+            let parsed = try { std.num.parse_u64(value.trim())? } catch {
+                std.Malformed { .. } => fail bad_query(name),
+                std.Overflow {} => fail out_of_range(name),
+            }
+            .Some(parsed)
+        },
+    }
+}
+
+pub fn query_i64_opt(pairs: Vec<QueryPair>, name: str) -> Option<i64> fails { ApiError } {
+    match query_find(pairs, name) {
+        .None => .None,
+        .Some(value) => {
+            let parsed = try { std.num.parse_i64(value.trim())? } catch {
+                std.Malformed { .. } => fail bad_query(name),
+                std.Overflow {} => fail out_of_range(name),
+            }
+            .Some(parsed)
+        },
+    }
+}
+
+pub fn include_metadata(pairs: Vec<QueryPair>) -> bool {
+    match query_find(pairs, "include") {
+        .Some(value) => {
+            for part in value.split(",") {
+                if std.text.eq_ignore_ascii_case(part.trim(), "metadata") {
+                    return true
+                }
+            }
+            false
+        },
+        .None => false,
+    }
+}
+
+pub fn metadata_header_headers(meta: Vec<Meta>) -> Vec<Header> {
+    let out = Vec.with_capacity(meta.len() + 1)
+    for m in meta {
+        out.push(header("x-ms-meta-${m.name}", m.value))
+    }
+    out
+}
+
+pub fn render_list_queues(s: Store, account: str, host: str, req: HttpRequest) -> std.bytes.Bytes fails { ApiError } {
+    let prefix = query_find(req.query, "prefix") ?? ""
+    let marker = query_find(req.query, "marker") ?? ""
+    let max_opt = query_u64_opt(req.query, "maxresults")?
+    let max_results: u64 = match max_opt {
+        .Some(value) => if value < 1 { fail out_of_range("maxresults") } else if value > 5000 { 5000 } else { value },
+        .None => 5000,
+    }
+    let include_meta = include_metadata(req.query)
+    let names = Vec.new()
+    for i in 0..s.queues.len() {
+        let q = s.queues[i]
+        if q.account == account && q.name.starts_with(prefix) {
+            if marker.len() == 0 || std.text.cmp(q.name, marker) is .Greater {
+                names.push(q.name.clone())
+            }
+        }
+    }
+    names.sort()
+    let page = Vec.new()
+    let take = if names.len() < max_results { names.len() } else { max_results }
+    let i: u64 = 0
+    while i < take {
+        page.push(names[i].clone())
+        i += 1
+    }
+    let next_marker = if names.len() > take && take > 0 { page[take - 1].clone() } else { "" }
+    let endpoint = if host.len() > 0 { "http://${host}/${account}" } else { "http://127.0.0.1:10001/${account}" }
+    let out = std.bytes.Bytes.with_capacity(1024)
+    out.push_str("<?xml version=\"1.0\" encoding=\"utf-8\"?><EnumerationResults ServiceEndpoint=\"")
+    xml_escape_into(mut out, endpoint)
+    out.push_str("\"><Prefix>")
+    xml_escape_into(mut out, prefix)
+    out.push_str("</Prefix><Marker>")
+    xml_escape_into(mut out, marker)
+    out.push_str("</Marker><MaxResults>")
+    out.push_str(std.text.show(max_results))
+    out.push_str("</MaxResults><Queues>")
+    for name in page {
+        let qi_opt = find_queue(s, account, name)
+        if qi_opt is .Some(qi) {
+            let q = s.queues[qi]
+            out.push_str("<Queue><Name>")
+            xml_escape_into(mut out, q.name)
+            out.push_str("</Name>")
+            if include_meta {
+                if q.metadata.len() == 0 {
+                    out.push_str("<Metadata />")
+                } else {
+                    out.push_str("<Metadata>")
+                    for m in q.metadata {
+                        out.push_str("<${m.name}>")
+                        xml_escape_into(mut out, m.value)
+                        out.push_str("</${m.name}>")
+                    }
+                    out.push_str("</Metadata>")
+                }
+            }
+            out.push_str("</Queue>")
+        }
+    }
+    out.push_str("</Queues><NextMarker>")
+    xml_escape_into(mut out, next_marker)
+    out.push_str("</NextMarker></EnumerationResults>")
+    out
+}
+
+pub fn render_sent_message(msg: MessageRecord) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("<?xml version=\"1.0\" encoding=\"utf-8\"?><QueueMessagesList><QueueMessage><MessageId>")
+    xml_escape_into(mut out, msg.id)
+    out.push_str("</MessageId><InsertionTime>")
+    out.push_str(format_rfc7231(msg.inserted_ms))
+    out.push_str("</InsertionTime><ExpirationTime>")
+    out.push_str(expiration_text(msg.expires_ms))
+    out.push_str("</ExpirationTime><PopReceipt>")
+    xml_escape_into(mut out, msg.pop_receipt)
+    out.push_str("</PopReceipt><TimeNextVisible>")
+    out.push_str(format_rfc7231(msg.visible_ms))
+    out.push_str("</TimeNextVisible></QueueMessage></QueueMessagesList>")
+    out
+}
+
+pub fn render_peeked_messages(messages: Vec<MessageRecord>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("<?xml version=\"1.0\" encoding=\"utf-8\"?><QueueMessagesList>")
+    for msg in messages {
+        out.push_str("<QueueMessage><MessageId>")
+        xml_escape_into(mut out, msg.id)
+        out.push_str("</MessageId><InsertionTime>")
+        out.push_str(format_rfc7231(msg.inserted_ms))
+        out.push_str("</InsertionTime><ExpirationTime>")
+        out.push_str(expiration_text(msg.expires_ms))
+        out.push_str("</ExpirationTime><DequeueCount>")
+        out.push_str(std.text.show(msg.dequeue_count))
+        out.push_str("</DequeueCount><MessageText>")
+        push_xml_text(mut out, msg.text)
+        out.push_str("</MessageText></QueueMessage>")
+    }
+    out.push_str("</QueueMessagesList>")
+    out
+}
+
+pub fn render_received_messages(messages: Vec<MessageRecord>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("<?xml version=\"1.0\" encoding=\"utf-8\"?><QueueMessagesList>")
+    for msg in messages {
+        out.push_str("<QueueMessage><MessageId>")
+        xml_escape_into(mut out, msg.id)
+        out.push_str("</MessageId><InsertionTime>")
+        out.push_str(format_rfc7231(msg.inserted_ms))
+        out.push_str("</InsertionTime><ExpirationTime>")
+        out.push_str(expiration_text(msg.expires_ms))
+        out.push_str("</ExpirationTime><PopReceipt>")
+        xml_escape_into(mut out, msg.pop_receipt)
+        out.push_str("</PopReceipt><TimeNextVisible>")
+        out.push_str(format_rfc7231(msg.visible_ms))
+        out.push_str("</TimeNextVisible><DequeueCount>")
+        out.push_str(std.text.show(msg.dequeue_count))
+        out.push_str("</DequeueCount><MessageText>")
+        push_xml_text(mut out, msg.text)
+        out.push_str("</MessageText></QueueMessage>")
+    }
+    out.push_str("</QueueMessagesList>")
+    out
+}
+
+pub fn clone_message(m: MessageRecord) -> MessageRecord {
+    MessageRecord {
+        id: m.id.clone(),
+        text: m.text.clone(),
+        inserted_ms: m.inserted_ms,
+        expires_ms: m.expires_ms,
+        visible_ms: m.visible_ms,
+        dequeue_count: m.dequeue_count,
+        pop_receipt: m.pop_receipt.clone(),
+    }
+}
+
+pub fn route_service(mut s: Store, account: str, req: HttpRequest) -> HttpResponse fails { ApiError } {
+    if req.method == "GET" {
+        let comp = query_find(req.query, "comp") ?? ""
+        if comp == "list" {
+            let host = header_value(req, "host")
+            let body = render_list_queues(s, account, host, req)?
+            return response(200, "application/xml", move body)
+        }
+    }
+    fail resource_not_found()
+}
+
+pub fn route_queue(mut s: Store, account: str, queue: str, req: HttpRequest, now_ms: i64) -> HttpResponse fails { ApiError } {
+    let comp = query_find(req.query, "comp") ?? ""
+    if req.method == "PUT" {
+        if comp == "metadata" {
+            let qi = match find_queue(s, account, queue) {
+                .Some(value) => value,
+                .None => fail queue_not_found(),
+            }
+            let _ = validate_queue_name(queue)?
+            let metadata = meta_from_headers(req)?
+            s.queues[qi].metadata = metadata
+            return response(204, "", empty_body())
+        }
+        if comp == "acl" {
+            return response(204, "", empty_body())
+        }
+        if comp.len() > 0 {
+            fail resource_not_found()
+        }
+        let metadata = meta_from_headers(req)?
+        let created = s.create_queue(account, queue, move metadata)?
+        if created {
+            return response(201, "", empty_body())
+        }
+        return response(204, "", empty_body())
+    }
+    if req.method == "GET" {
+        if comp == "metadata" {
+            let qi = s.get_queue_index(account, queue, now_ms)?
+            let headers = Vec.new()
+            let count = s.queues[qi].messages.len()
+            headers.push(header("x-ms-approximate-messages-count", std.text.show(count)))
+            for m in s.queues[qi].metadata {
+                headers.push(header("x-ms-meta-${m.name}", m.value))
+            }
+            return response_with_headers(200, "", move empty_body(), move headers)
+        }
+        if comp == "acl" {
+            let _ = s.get_queue_index(account, queue, now_ms)?
+            let body = std.bytes.Bytes.with_capacity(64)
+            body.push_str("<?xml version=\"1.0\" encoding=\"utf-8\"?><SignedIdentifiers />")
+            return response(200, "application/xml", move body)
+        }
+        fail resource_not_found()
+    }
+    if req.method == "DELETE" {
+        let qi = match find_queue(s, account, queue) {
+            .Some(value) => value,
+            .None => fail queue_not_found(),
+        }
+        let _ = validate_queue_name(queue)?
+        let dropped: bool = try {
+            let _ = s.queues.remove(qi)?
+            true
+        } catch {
+            std.NotFound { .. } => false
+        }
+        let _ = dropped
+        return response(204, "", empty_body())
+    }
+    fail method_not_allowed()
+}
+
+pub fn handle_send(mut s: Store, account: str, queue: str, req: HttpRequest, now_ms: i64) -> HttpResponse fails { ApiError } {
+    let qi = s.get_queue_index(account, queue, now_ms)?
+    if req.body.len() == 0 {
+        fail invalid_xml()
+    }
+    let text_opt = extract_message_text(req.body)?
+    let text = match text_opt {
+        .Some(value) => value,
+        .None => fail invalid_xml(),
+    }
+    if text.len() > MAX_MESSAGE_BYTES {
+        fail message_too_large()
+    }
+    let vt_opt = query_i64_opt(req.query, "visibilitytimeout")?
+    let vt: i64 = match vt_opt {
+        .Some(value) => if value < 0 || value > MAX_VISIBILITY_SECONDS { fail out_of_range("visibilitytimeout") } else { value },
+        .None => 0,
+    }
+    let ttl_opt = query_i64_opt(req.query, "messagettl")?
+    let ttl: i64 = match ttl_opt {
+        .Some(value) => if value == -1 || (value >= 1 && value <= 2147483647) { value } else { fail out_of_range("messagettl") },
+        .None => DEFAULT_TTL_SECONDS,
+    }
+    let expires_ms: i64 = if ttl == -1 {
+        0
+    } else {
+        now_ms + ttl * 1000
+    }
+    if expires_ms != 0 && vt * 1000 > expires_ms - now_ms {
+        fail out_of_range("visibilitytimeout")
+    }
+    let id = s.next_token("m")
+    let receipt = s.next_token("p")
+    let record = MessageRecord {
+        id: id,
+        text: text,
+        inserted_ms: now_ms,
+        expires_ms: expires_ms,
+        visible_ms: now_ms + vt * 1000,
+        dequeue_count: 0,
+        pop_receipt: receipt,
+    }
+    s.queues[qi].messages.push(clone_message(record))
+    let body = render_sent_message(record)
+    response(201, "application/xml", move body)
+}
+
+pub fn parse_count(pairs: Vec<QueryPair>, default_value: u64) -> u64 fails { ApiError } {
+    match query_u64_opt(pairs, "numofmessages")? {
+        .Some(value) => {
+            if value < 1 || value > 32 {
+                fail out_of_range("numofmessages")
+            }
+            value
+        },
+        .None => default_value,
+    }
+}
+
+pub fn handle_receive(mut s: Store, account: str, queue: str, req: HttpRequest, now_ms: i64) -> HttpResponse fails { ApiError } {
+    let qi = s.get_queue_index(account, queue, now_ms)?
+    let count = parse_count(req.query, 1)?
+    let vt_opt = query_i64_opt(req.query, "visibilitytimeout")?
+    let vt: i64 = match vt_opt {
+        .Some(value) => if value < 1 || value > MAX_VISIBILITY_SECONDS { fail out_of_range("visibilitytimeout") } else { value },
+        .None => 30,
+    }
+    let picked = Vec.new()
+    let m = 0
+    while m < s.queues[qi].messages.len() && picked.len() < count {
+        let visible = s.queues[qi].messages[m].visible_ms <= now_ms
+        if visible {
+            let new_receipt = s.next_token("p")
+            s.queues[qi].messages[m].dequeue_count += 1
+            s.queues[qi].messages[m].pop_receipt = new_receipt
+            s.queues[qi].messages[m].visible_ms = now_ms + vt * 1000
+            picked.push(clone_message(s.queues[qi].messages[m]))
+        }
+        m += 1
+    }
+    let body = render_received_messages(picked)
+    response(200, "application/xml", move body)
+}
+
+pub fn handle_peek(mut s: Store, account: str, queue: str, req: HttpRequest, now_ms: i64) -> HttpResponse fails { ApiError } {
+    let qi = s.get_queue_index(account, queue, now_ms)?
+    let count = parse_count(req.query, 1)?
+    let picked = Vec.new()
+    let m = 0
+    while m < s.queues[qi].messages.len() && picked.len() < count {
+        let msg = s.queues[qi].messages[m]
+        if msg.visible_ms <= now_ms {
+            picked.push(clone_message(msg))
+        }
+        m += 1
+    }
+    let body = render_peeked_messages(picked)
+    response(200, "application/xml", move body)
+}
+
+pub fn handle_clear(mut s: Store, account: str, queue: str, now_ms: i64) -> HttpResponse fails { ApiError } {
+    let qi = s.get_queue_index(account, queue, now_ms)?
+    s.queues[qi].messages.clear()
+    response(204, "", empty_body())
+}
+
+pub fn find_message(s: Store, qi: u64, message_id: str) -> Option<u64> {
+    for m in 0..s.queues[qi].messages.len() {
+        if s.queues[qi].messages[m].id == message_id {
+            return .Some(m)
+        }
+    }
+    .None
+}
+
+pub fn handle_update(mut s: Store, account: str, queue: str, message_id: str, req: HttpRequest, now_ms: i64) -> HttpResponse fails { ApiError } {
+    let qi = s.get_queue_index(account, queue, now_ms)?
+    let receipt = match query_find(req.query, "popreceipt") {
+        .Some(value) => value,
+        .None => fail missing_query("popreceipt"),
+    }
+    let vt = match query_i64_opt(req.query, "visibilitytimeout")? {
+        .Some(value) => if value < 0 || value > MAX_VISIBILITY_SECONDS { fail out_of_range("visibilitytimeout") } else { value },
+        .None => fail missing_query("visibilitytimeout"),
+    }
+    let mi = match find_message(s, qi, message_id) {
+        .Some(value) => value,
+        .None => fail message_not_found(),
+    }
+    if s.queues[qi].messages[mi].pop_receipt != receipt {
+        fail pop_receipt_mismatch()
+    }
+    if req.body.len() > 0 {
+        let text_opt = extract_message_text(req.body)?
+        let text = match text_opt {
+            .Some(value) => value,
+            .None => fail invalid_xml(),
+        }
+        if text.len() > MAX_MESSAGE_BYTES {
+            fail message_too_large()
+        }
+        s.queues[qi].messages[mi].text = text
+    }
+    let new_receipt = s.next_token("p")
+    let next_visible = now_ms + vt * 1000
+    s.queues[qi].messages[mi].pop_receipt = new_receipt.clone()
+    s.queues[qi].messages[mi].visible_ms = next_visible
+    let headers = Vec.new()
+    headers.push(header("x-ms-popreceipt", new_receipt))
+    headers.push(header("x-ms-time-next-visible", format_rfc7231(next_visible)))
+    response_with_headers(204, "", move empty_body(), move headers)
+}
+
+pub fn handle_delete_message(mut s: Store, account: str, queue: str, message_id: str, req: HttpRequest, now_ms: i64) -> HttpResponse fails { ApiError } {
+    let qi = s.get_queue_index(account, queue, now_ms)?
+    let receipt = match query_find(req.query, "popreceipt") {
+        .Some(value) => value,
+        .None => fail missing_query("popreceipt"),
+    }
+    let mi = match find_message(s, qi, message_id) {
+        .Some(value) => value,
+        .None => fail message_not_found(),
+    }
+    if s.queues[qi].messages[mi].pop_receipt != receipt {
+        fail pop_receipt_mismatch()
+    }
+    let dropped: bool = try {
+        let _ = s.queues[qi].messages.remove(mi)?
+        true
+    } catch {
+        std.NotFound { .. } => false
+    }
+    let _ = dropped
+    response(204, "", empty_body())
+}
+
+pub fn route_messages(mut s: Store, account: str, queue: str, req: HttpRequest, now_ms: i64) -> HttpResponse fails { ApiError } {
+    if req.method == "POST" {
+        return handle_send(mut s, account, queue, req, now_ms)?
+    }
+    if req.method == "DELETE" {
+        return handle_clear(mut s, account, queue, now_ms)?
+    }
+    if req.method == "GET" {
+        let peek_opt = query_find(req.query, "peekonly")
+        if peek_opt is .Some(value) && std.text.eq_ignore_ascii_case(value, "true") {
+            return handle_peek(mut s, account, queue, req, now_ms)?
+        }
+        return handle_receive(mut s, account, queue, req, now_ms)?
+    }
+    fail method_not_allowed()
+}
+
+pub fn route_message(mut s: Store, account: str, queue: str, message_id: str, req: HttpRequest, now_ms: i64) -> HttpResponse fails { ApiError } {
+    if req.method == "PUT" {
+        return handle_update(mut s, account, queue, message_id, req, now_ms)?
+    }
+    if req.method == "DELETE" {
+        return handle_delete_message(mut s, account, queue, message_id, req, now_ms)?
+    }
+    fail method_not_allowed()
+}
+
+pub fn decode_segment(s: str) -> str fails { std.Malformed } {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '%' && i + 2 < s.len() {
+            let hi = hex_nibble(s.byte(i + 1))
+            let lo = hex_nibble(s.byte(i + 2))
+            match (hi, lo) {
+                (.Some(a), .Some(b)) => {
+                    out.push_byte(a * 16 + b)
+                    i += 3
+                    continue
+                },
+                _ => {},
+            }
+        }
+        out.push_byte(c)
+        i += 1
+    }
+    out.to_str()?
+}
+
+pub fn hex_nibble(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { return .Some(c - '0') }
+    if c >= 'a' && c <= 'f' { return .Some(c - 'a' + 10) }
+    if c >= 'A' && c <= 'F' { return .Some(c - 'A' + 10) }
+    .None
+}
+
+pub fn route(mut s: Store, req: HttpRequest, now_ms: i64) -> HttpResponse fails { ApiError } {
+    let segs = Vec.new()
+    for raw in req.path.split("/") {
+        if raw.len() > 0 {
+            let decoded = try { decode_segment(raw)? } catch {
+                std.Malformed { .. } => fail bad_request("The request path is not valid UTF-8."),
+            }
+            segs.push(decoded)
+        }
+    }
+    if segs.len() == 0 {
+        fail resource_not_found()
+    }
+    let account = segs[0]
+    if segs.len() == 1 {
+        return route_service(mut s, account, req)?
+    }
+    let queue = segs[1]
+    if segs.len() == 2 {
+        return route_queue(mut s, account, queue, req, now_ms)?
+    }
+    if segs.len() == 3 && segs[2] == "messages" {
+        return route_messages(mut s, account, queue, req, now_ms)?
+    }
+    if segs.len() == 4 && segs[2] == "messages" {
+        return route_message(mut s, account, queue, segs[3], req, now_ms)?
+    }
+    fail resource_not_found()
+}
+
+pub fn handle(mut s: Store, req: HttpRequest, now_ms: i64) -> std.bytes.Bytes {
+    let head = req.method == "HEAD"
+    let resp = try {
+        route(mut s, req, now_ms)?
+    } catch {
+        err => render_error(err),
+    }
+    let seq = s.seq
+    render_http_response(resp, head, now_ms, seq)
+}

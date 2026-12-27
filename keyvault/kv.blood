@@ -1,0 +1,615 @@
+namespace keyvault
+
+pub const RECOVERY_LEVEL: str = "Recoverable+Purgeable"
+pub const RECOVERABLE_DAYS: u64 = 90u64
+pub const PURGE_SECONDS: i64 = 90i64 * 86400i64
+
+struct SecretVersion {
+    value: str,
+    version: str,
+    content_type: Option<str>,
+    tags: Map<str, str>,
+    enabled: bool,
+    created: i64,
+    updated: i64,
+    not_before: Option<i64>,
+    expires: Option<i64>,
+}
+
+struct SecretRecord {
+    name: str,
+    versions: Vec<SecretVersion>,
+    deleted_date: i64,
+    scheduled_purge_date: i64,
+    recovery_id: str,
+}
+
+pub struct Store {
+    active: Map<str, SecretRecord>,
+    deleted: Map<str, SecretRecord>,
+    backups: Map<str, SecretRecord>,
+    seq: u64,
+}
+
+pub struct Response {
+    status: u16,
+    body: str,
+    content_type: str,
+    extra_headers: str,
+}
+
+pub fn Store.new() -> Store {
+    Store {
+        active: Map.new<str, SecretRecord>(),
+        deleted: Map.new<str, SecretRecord>(),
+        backups: Map.new<str, SecretRecord>(),
+        seq: 0u64,
+    }
+}
+
+fn response_json(status: u16, body: str) -> Response {
+    Response {
+        status,
+        body: body.clone(),
+        content_type: "application/json; charset=utf-8",
+        extra_headers: "",
+    }
+}
+
+fn response_empty(status: u16) -> Response {
+    Response {
+        status,
+        body: "",
+        content_type: "",
+        extra_headers: "",
+    }
+}
+
+fn error_response(status: u16, code: str, message: str) -> Response {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.key("error")
+    w.begin_object()
+    w.field_str("code", code)
+    w.field_str("message", message)
+    w.end_object()
+    w.end_object()
+    response_json(status, w.finish())
+}
+
+fn not_found(name: str) -> Response {
+    error_response(404u16, "SecretNotFound", "A secret with (name/id) ${name} was not found in this key vault.")
+}
+
+fn bad_parameter(message: str) -> Response {
+    error_response(400u16, "BadParameter", message)
+}
+
+fn conflict(message: str) -> Response {
+    error_response(409u16, "Conflict", message)
+}
+
+fn valid_name(name: str) -> bool {
+    let bs: [u8] = name
+    if bs.len == 0u64 || bs.len > 127u64 { return false }
+    for i in 0..bs.len {
+        let b: u8 = bs[i]
+        let ok: bool = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 45u8
+        if !ok { return false }
+    }
+    true
+}
+
+@overflow(wrap)
+fn next_token(mut store: Store) -> str {
+    store.seq += 1u64
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+    let hi: u64 = store.seq * 0x9e3779b97f4a7c15u64
+    let lo: u64 = (store.seq ^ 0xd1b54a32d192ed03u64) * 0x94d049bb133111ebu64
+    b.push_hex(hi, 16u64, .Lower)
+    b.push_hex(lo, 16u64, .Lower)
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+fn latest_index(rec: SecretRecord) -> Option<u64> {
+    if rec.versions.len() == 0u64 { .None } else { .Some(rec.versions.len() - 1u64) }
+}
+
+fn find_version_index(rec: SecretRecord, version: str) -> Option<u64> {
+    if version.len() == 0u64 { return latest_index(rec) }
+    let i: u64 = rec.versions.len()
+    while i > 0u64 {
+        i -= 1u64
+        if rec.versions.get_cloned(i) is .Some(v) {
+            if v.version == version { return .Some(i) }
+        }
+    }
+    .None
+}
+
+fn doc_time(node: std.json.DocNode) -> Option<i64> {
+    if node.is_null() { return .None }
+    if node.as_i64() is .Some(i) { return .Some(i) }
+    if node.as_u64() is .Some(u) {
+        if u <= 9223372036854775807u64 { return .Some(u.to_i64()) }
+    }
+    .None
+}
+
+fn parse_tags(node: std.json.DocNode) -> Option<Map<str, str>> {
+    if !node.is_object() { return .None }
+    let tags: Map<str, str> = Map.new()
+    let it: std.json.DocFields = node.fields()
+    while it.next(node) is .Some(f) {
+        let k: str = f.key_str().clone()
+        let .Some(v) = f.value.as_str() else { return .None }
+        tags.insert(k, v)
+    }
+    .Some(tags)
+}
+
+fn write_tags(mut w: std.json.Writer, tags: Map<str, str>) {
+    w.key("tags")
+    w.begin_object()
+    for k in tags.keys_view() {
+        let v: str = tags.get_str(k) ?? ""
+        w.field_str(k, v)
+    }
+    w.end_object()
+}
+
+fn write_attributes(mut w: std.json.Writer, ver: SecretVersion) {
+    w.key("attributes")
+    w.begin_object()
+    w.field_bool("enabled", ver.enabled)
+    w.field_i64("created", ver.created)
+    w.field_i64("updated", ver.updated)
+    match ver.not_before {
+        .Some(n) => w.field_i64("nbf", n),
+        .None => (),
+    }
+    match ver.expires {
+        .Some(e) => w.field_i64("exp", e),
+        .None => (),
+    }
+    w.field_str("recoveryLevel", RECOVERY_LEVEL)
+    w.field_u64("recoverableDays", RECOVERABLE_DAYS)
+    w.end_object()
+}
+
+fn secret_id(host: str, name: str, version: str) -> str {
+    let base: str = if host.len() > 0u64 { "https://${host}" } else { "https://127.0.0.1" }
+    if version.len() > 0u64 {
+        "${base}/secrets/${name}/${version}"
+    } else {
+        "${base}/secrets/${name}"
+    }
+}
+
+fn write_secret_bundle_body(mut w: std.json.Writer, ver: SecretVersion, name: str, host: str) {
+    w.field_str("value", ver.value)
+    w.field_str("id", secret_id(host, name, ver.version))
+    match ver.content_type {
+        .Some(ct) => w.field_str("contentType", ct),
+        .None => (),
+    }
+    write_attributes(mut w, ver)
+    if ver.tags.len() > 0u64 { write_tags(mut w, ver.tags) }
+}
+
+fn secret_bundle(ver: SecretVersion, name: str, host: str) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    write_secret_bundle_body(mut w, ver, name, host)
+    w.end_object()
+    w.finish()
+}
+
+fn write_secret_item(mut w: std.json.Writer, ver: SecretVersion, name: str, host: str, include_version: bool) {
+    w.begin_object()
+    let version: str = if include_version { ver.version.clone() } else { "" }
+    w.field_str("id", secret_id(host, name, version))
+    match ver.content_type {
+        .Some(ct) => w.field_str("contentType", ct),
+        .None => (),
+    }
+    write_attributes(mut w, ver)
+    if ver.tags.len() > 0u64 { write_tags(mut w, ver.tags) }
+    w.end_object()
+}
+
+fn write_deleted_bundle_fields(
+    mut w: std.json.Writer,
+    ver: SecretVersion,
+    rec: SecretRecord,
+    host: str,
+) {
+    let name: str = rec.name.clone()
+    write_secret_bundle_body(mut w, ver, name, host)
+    w.field_str("recoveryId", rec.recovery_id)
+    w.field_i64("deletedDate", rec.deleted_date)
+    w.field_i64("scheduledPurgeDate", rec.scheduled_purge_date)
+}
+
+fn deleted_bundle(rec: SecretRecord, host: str) -> Option<str> {
+    let .Some(i) = latest_index(rec) else { return .None }
+    let .Some(ver) = rec.versions.get_cloned(i) else { return .None }
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    write_deleted_bundle_fields(mut w, ver, rec, host)
+    w.end_object()
+    .Some(w.finish())
+}
+
+fn write_deleted_item(
+    mut w: std.json.Writer,
+    ver: SecretVersion,
+    rec: SecretRecord,
+    host: str,
+) {
+    w.begin_object()
+    w.field_str("id", secret_id(host, rec.name, ""))
+    match ver.content_type {
+        .Some(ct) => w.field_str("contentType", ct),
+        .None => (),
+    }
+    write_attributes(mut w, ver)
+    if ver.tags.len() > 0u64 { write_tags(mut w, ver.tags) }
+    w.field_str("recoveryId", rec.recovery_id)
+    w.field_i64("deletedDate", rec.deleted_date)
+    w.field_i64("scheduledPurgeDate", rec.scheduled_purge_date)
+    w.end_object()
+}
+
+fn check_usable(ver: SecretVersion, now: i64) -> Option<Response> {
+    if !ver.enabled {
+        return .Some(error_response(403u16, "SecretDisabled", "The secret is disabled."))
+    }
+    match ver.expires {
+        .Some(e) => if now >= e {
+            return .Some(error_response(403u16, "SecretExpired", "The secret has expired."))
+        },
+        .None => (),
+    }
+    match ver.not_before {
+        .Some(n) => if now < n {
+            return .Some(error_response(403u16, "SecretNotActive", "The secret is not active yet."))
+        },
+        .None => (),
+    }
+    .None
+}
+
+fn handle_get_secret(store: Store, host: str, name: str, version: str, now: i64) -> Response {
+    let opt: Option<SecretRecord> = store.active.get_cloned_str(name)
+    let .Some(rec) = opt else { return not_found(name) }
+    let .Some(i) = find_version_index(rec, version) else {
+        return error_response(404u16, "SecretNotFound", "A secret with (name/id) ${name}/${version} was not found in this key vault.")
+    }
+    let .Some(ver) = rec.versions.get_cloned(i) else { return not_found(name) }
+    if check_usable(ver, now) is .Some(r) { return r }
+    response_json(200u16, secret_bundle(ver, name, host))
+}
+
+fn handle_set_secret(mut store: Store, host: str, name: str, body: str, now: i64) -> Response {
+    if !valid_name(name) {
+        return bad_parameter("The secret name '${name}' is invalid. A secret name must contain only alphanumeric characters and hyphens.")
+    }
+    let doc: std.json.Doc = try { std.json.Doc.parse(body)? } catch {
+        _ => return bad_parameter("The request body is not valid JSON."),
+    }
+    let root: std.json.DocNode = doc.root()
+    if !root.is_object() { return bad_parameter("The request body must be a JSON object.") }
+    let value_opt: Option<str> = match root.get("value") { .Some(v) => v.as_str(), .None => Option.None }
+    let .Some(value) = value_opt else {
+        return bad_parameter("The request body must contain a string 'value'.")
+    }
+    let tags: Map<str, str> = if root.get("tags") is .Some(tn) {
+        match parse_tags(tn) {
+            .Some(t) => t,
+            .None => return bad_parameter("'tags' must be an object with string values."),
+        }
+    } else {
+        Map.new<str, str>()
+    }
+    let content_type: Option<str> = if root.get("contentType") is .Some(cn) {
+        if cn.is_null() { .None } else {
+            let .Some(s) = cn.as_str() else { return bad_parameter("'contentType' must be a string.") }
+            .Some(s)
+        }
+    } else {
+        .None
+    }
+    let enabled: bool = true
+    let not_before: Option<i64> = .None
+    let expires: Option<i64> = .None
+    if root.get("attributes") is .Some(an) {
+        if !an.is_object() && !an.is_null() { return bad_parameter("'attributes' must be an object.") }
+        if an.is_object() {
+            if an.get("enabled") is .Some(en) {
+                if en.as_bool() is .Some(b) { enabled = b } else { return bad_parameter("'attributes.enabled' must be a boolean.") }
+            }
+            if an.get("nbf") is .Some(nn) {
+                if nn.is_null() { not_before = .None } else if doc_time(nn) is .Some(t) { not_before = .Some(t) } else { return bad_parameter("'attributes.nbf' must be a unix timestamp.") }
+            }
+            if an.get("exp") is .Some(xn) {
+                if xn.is_null() { expires = .None } else if doc_time(xn) is .Some(t) { expires = .Some(t) } else { return bad_parameter("'attributes.exp' must be a unix timestamp.") }
+            }
+        }
+    }
+    let version: str = next_token(mut store)
+    let ver: SecretVersion = SecretVersion {
+        value,
+        version,
+        content_type,
+        tags,
+        enabled,
+        created: now,
+        updated: now,
+        not_before,
+        expires,
+    }
+    let payload: str = secret_bundle(ver, name, host)
+    let inserted: bool = false
+    let recs: [SecretRecord] = store.active.values_view_mut()
+    for rec in mut recs {
+        if rec.name == name {
+            rec.versions.push(ver.clone())
+            inserted = true
+            break
+        }
+    }
+    if !inserted {
+        let versions: Vec<SecretVersion> = Vec.new()
+        versions.push(ver)
+        store.active.insert(name.clone(), SecretRecord {
+            name: name.clone(),
+            versions,
+            deleted_date: 0i64,
+            scheduled_purge_date: 0i64,
+            recovery_id: "",
+        })
+    }
+    response_json(200u16, payload)
+}
+
+fn handle_update_secret(mut store: Store, host: str, name: str, version: str, body: str, now: i64) -> Response {
+    let doc: std.json.Doc = try { std.json.Doc.parse(body)? } catch {
+        _ => return bad_parameter("The request body is not valid JSON."),
+    }
+    let root: std.json.DocNode = doc.root()
+    if !root.is_object() { return bad_parameter("The request body must be a JSON object.") }
+    let opt: Option<SecretRecord> = store.active.remove(name)
+    let .Some(rec) = opt else { return not_found(name) }
+    let .Some(i) = find_version_index(rec, version) else {
+        store.active.insert(name.clone(), rec)
+        return error_response(404u16, "SecretNotFound", "A secret with (name/id) ${name}/${version} was not found in this key vault.")
+    }
+    let new_content_type: Option<Option<str>> = .None
+    if root.get("contentType") is .Some(cn) {
+        if cn.is_null() { new_content_type = .Some(.None) } else {
+            let .Some(s) = cn.as_str() else {
+                store.active.insert(name.clone(), rec)
+                return bad_parameter("'contentType' must be a string.")
+            }
+            new_content_type = .Some(.Some(s))
+        }
+    }
+    let new_tags: Option<Map<str, str>> = .None
+    if root.get("tags") is .Some(tn) {
+        if tn.is_null() { new_tags = .Some(Map.new<str, str>()) } else {
+            match parse_tags(tn) {
+                .Some(t) => new_tags = .Some(t),
+                .None => {
+                    store.active.insert(name.clone(), rec)
+                    return bad_parameter("'tags' must be an object with string values.")
+                },
+            }
+        }
+    }
+    let set_enabled: Option<bool> = .None
+    let set_nbf: Option<Option<i64>> = .None
+    let set_exp: Option<Option<i64>> = .None
+    if root.get("attributes") is .Some(an) {
+        if an.is_object() {
+            if an.get("enabled") is .Some(en) {
+                if en.as_bool() is .Some(b) { set_enabled = .Some(b) } else {
+                    store.active.insert(name.clone(), rec)
+                    return bad_parameter("'attributes.enabled' must be a boolean.")
+                }
+            }
+            if an.get("nbf") is .Some(nn) {
+                if nn.is_null() { set_nbf = .Some(.None) } else if doc_time(nn) is .Some(t) { set_nbf = .Some(.Some(t)) } else {
+                    store.active.insert(name.clone(), rec)
+                    return bad_parameter("'attributes.nbf' must be a unix timestamp.")
+                }
+            }
+            if an.get("exp") is .Some(xn) {
+                if xn.is_null() { set_exp = .Some(.None) } else if doc_time(xn) is .Some(t) { set_exp = .Some(.Some(t)) } else {
+                    store.active.insert(name.clone(), rec)
+                    return bad_parameter("'attributes.exp' must be a unix timestamp.")
+                }
+            }
+        } else if !an.is_null() {
+            store.active.insert(name.clone(), rec)
+            return bad_parameter("'attributes' must be an object.")
+        }
+    }
+    let .Some(updated_ver) = rec.versions.get_cloned(i) else {
+        store.active.insert(name.clone(), rec)
+        return not_found(name)
+    }
+    if new_content_type is .Some(ct) { updated_ver.content_type = ct }
+    if new_tags is .Some(t) { updated_ver.tags = t }
+    if set_enabled is .Some(b) { updated_ver.enabled = b }
+    if set_nbf is .Some(n) { updated_ver.not_before = n }
+    if set_exp is .Some(e) { updated_ver.expires = e }
+    updated_ver.updated = now
+    let payload: str = secret_bundle(updated_ver, name, host)
+    rec.versions[i] = updated_ver
+    store.active.insert(name.clone(), rec)
+    response_json(200u16, payload)
+}
+
+fn handle_delete_secret(mut store: Store, host: str, name: str, now: i64) -> Response {
+    let opt: Option<SecretRecord> = store.active.remove(name)
+    let .Some(rec) = opt else { return not_found(name) }
+    rec.deleted_date = now
+    rec.scheduled_purge_date = now + PURGE_SECONDS
+    let base: str = if host.len() > 0u64 { "https://${host}" } else { "https://127.0.0.1" }
+    rec.recovery_id = "${base}/deletedsecrets/${name}"
+    let payload_opt: Option<str> = deleted_bundle(rec, host)
+    let .Some(payload) = payload_opt else {
+        store.active.insert(name.clone(), rec)
+        return not_found(name)
+    }
+    store.deleted.insert(name.clone(), rec)
+    response_json(200u16, payload)
+}
+
+fn handle_get_deleted_secret(store: Store, host: str, name: str) -> Response {
+    let opt: Option<SecretRecord> = store.deleted.get_cloned_str(name)
+    let .Some(rec) = opt else { return not_found(name) }
+    let payload_opt: Option<str> = deleted_bundle(rec, host)
+    let .Some(payload) = payload_opt else { return not_found(name) }
+    response_json(200u16, payload)
+}
+
+fn handle_list_deleted(store: Store, host: str) -> Response {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.key("value")
+    w.begin_array()
+    for rec in store.deleted.values_view() {
+        if latest_index(rec) is .Some(i) {
+            if rec.versions.get_cloned(i) is .Some(ver) {
+                write_deleted_item(mut w, ver, rec, host)
+            }
+        }
+    }
+    w.end_array()
+    w.end_object()
+    response_json(200u16, w.finish())
+}
+
+fn handle_purge_deleted(mut store: Store, name: str) -> Response {
+    if store.deleted.remove(name) is .None { return not_found(name) }
+    response_empty(204u16)
+}
+
+fn handle_recover_deleted(mut store: Store, host: str, name: str) -> Response {
+    if store.active.contains_str(name) {
+        return conflict("A secret with the same name already exists in this vault.")
+    }
+    let opt: Option<SecretRecord> = store.deleted.remove(name)
+    let .Some(rec) = opt else { return not_found(name) }
+    rec.deleted_date = 0i64
+    rec.scheduled_purge_date = 0i64
+    rec.recovery_id = ""
+    let payload_opt: Option<str> = if latest_index(rec) is .Some(i) {
+        if rec.versions.get_cloned(i) is .Some(ver) {
+            .Some(secret_bundle(ver, name, host))
+        } else { Option.None }
+    } else {
+        Option.None
+    }
+    let .Some(payload) = payload_opt else {
+        store.deleted.insert(name.clone(), rec)
+        return not_found(name)
+    }
+    store.active.insert(name.clone(), rec)
+    response_json(200u16, payload)
+}
+
+fn handle_list_secrets(store: Store, host: str) -> Response {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.key("value")
+    w.begin_array()
+    for rec in store.active.values_view() {
+        if latest_index(rec) is .Some(i) {
+            if rec.versions.get_cloned(i) is .Some(ver) {
+                write_secret_item(mut w, ver, rec.name, host, false)
+            }
+        }
+    }
+    w.end_array()
+    w.end_object()
+    response_json(200u16, w.finish())
+}
+
+fn handle_list_versions(store: Store, host: str, name: str) -> Response {
+    let opt: Option<SecretRecord> = store.active.get_cloned_str(name)
+    let .Some(rec) = opt else { return not_found(name) }
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.key("value")
+    w.begin_array()
+    let i: u64 = rec.versions.len()
+    while i > 0u64 {
+        i -= 1u64
+        if rec.versions.get_cloned(i) is .Some(ver) {
+            write_secret_item(mut w, ver, name, host, true)
+        }
+    }
+    w.end_array()
+    w.end_object()
+    response_json(200u16, w.finish())
+}
+
+fn handle_backup_secret(mut store: Store, name: str) -> Response {
+    let opt: Option<SecretRecord> = store.active.get_cloned_str(name)
+    let .Some(rec) = opt else { return not_found(name) }
+    let token: str = next_token(mut store)
+    let blob: str = std.enc.base64_str(token, .UrlNoPad)
+    store.backups.insert(token, rec)
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("value", blob)
+    w.end_object()
+    response_json(200u16, w.finish())
+}
+
+fn handle_restore_secret(mut store: Store, host: str, body: str) -> Response {
+    let doc: std.json.Doc = try { std.json.Doc.parse(body)? } catch {
+        _ => return bad_parameter("The request body is not valid JSON."),
+    }
+    let root: std.json.DocNode = doc.root()
+    let blob_opt: Option<str> = match root.get("value") { .Some(v) => v.as_str(), .None => Option.None }
+    let .Some(blob) = blob_opt else {
+        return bad_parameter("The request body must contain a base64url 'value'.")
+    }
+    let bytes: [u8] = blob
+    let decoded: Vec<u8> = try {
+        std.enc.base64_decode_vec_with(bytes, .Url, .Lenient)?
+    } catch {
+        _ => return bad_parameter("The backup blob is not valid base64url."),
+    }
+    let token: str = std.text.from_utf8_lossy(decoded.view_of())
+    let opt: Option<SecretRecord> = store.backups.get_cloned_str(token)
+    let .Some(rec) = opt else { return bad_parameter("The backup blob is invalid.") }
+    if store.active.contains_str(rec.name) || store.deleted.contains_str(rec.name) {
+        return conflict("A secret with the same name already exists in this vault.")
+    }
+    let payload_opt: Option<str> = if latest_index(rec) is .Some(i) {
+        if rec.versions.get_cloned(i) is .Some(ver) {
+            .Some(secret_bundle(ver, rec.name, host))
+        } else { Option.None }
+    } else { Option.None }
+    let .Some(payload) = payload_opt else { return bad_parameter("The backup blob is invalid.") }
+    let name: str = rec.name.clone()
+    store.active.insert(name, rec)
+    response_json(200u16, payload)
+}
+
+fn challenge_response(host: str) -> Response {
+    let raw_host: str = if host.len() > 0u64 { host.clone() } else { "127.0.0.1".clone() }
+    let resource: str = raw_host.clone()
+    let dot: u64 = try { raw_host.find(".")? } catch { _ => raw_host.len() }
+    if dot < raw_host.len() && dot + 1u64 < raw_host.len() {
+        resource = raw_host[dot + 1u64..raw_host.len()].clone()
+    }
+    let r: Response = error_response(401u16, "Unauthorized", "AKV10000: Request is missing a Bearer or PoP token.")
+    r.extra_headers = "WWW-Authenticate: Bearer authorization=\"https://login.microsoftonline.com/common\", resource=\"https://${resource}\"\r\n"
+    r
+}

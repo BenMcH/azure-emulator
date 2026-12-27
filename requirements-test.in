@@ -1,0 +1,10 @@
+azure-servicebus
+azure-keyvault-secrets
+azure-appconfiguration
+pytest
+azure-storage-blob
+azure-storage-file-datalake
+azure-storage-file-share
+azure-data-tables
+azure-storage-queue
+azure-cosmos

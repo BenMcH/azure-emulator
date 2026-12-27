@@ -1,0 +1,1499 @@
+namespace servicebus
+
+// ---- Server model ---------------------------------------------------------
+
+struct InFlight {
+    channel: u16
+    delivery_id: u64
+    delivery_tag: Vec<u8>
+    link_handle: u32
+    entity: str
+    msg: StoredMsg
+    lock_expires_at_ms: i64
+    released: bool
+    lost_condition: str
+}
+
+struct LinkState {
+    handle: u32
+    name: str
+    role_client: bool // true: client is receiver, server is sender
+    route: str        // normalized address/path used for management matching
+    entity: str       // queue/topic/subscription entity path (empty for $cbs/$management)
+    is_cbs: bool
+    is_mgmt: bool
+    credit: u32
+    outgoing_settle: bool
+    is_session: bool
+    session_filter: str
+    pending: Vec<Vec<u8>>
+    partial: Vec<u8>
+    partial_active: bool
+    partial_delivery_id: u64
+    partial_tag: Vec<u8>
+    partial_settled: bool
+    partial_format: u64
+    detached: bool
+}
+
+struct SessionState {
+    channel: u16
+    next_out_id: u64
+    links: Vec<LinkState>
+}
+
+struct Conn {
+    id: u64
+    raw: i32
+    inbuf: std.bytes.Bytes
+    outbuf: std.bytes.Bytes
+    outpos: u64
+    phase: u32
+    closed: bool
+    closing: bool
+    sessions: Vec<SessionState>
+    unsettled: Vec<InFlight>
+    next_tag: u64
+}
+
+fn new_conn(raw: i32, id: u64) -> Conn {
+    Conn {
+        id: id
+        raw: raw
+        inbuf: std.bytes.Bytes.new()
+        outbuf: std.bytes.Bytes.new()
+        outpos: 0u64
+        phase: 0u32
+        closed: false
+        closing: false
+        sessions: Vec.new<SessionState>()
+        unsettled: Vec.new<InFlight>()
+        next_tag: 1u64
+    }
+}
+
+fn fd_recv(raw: i32, mut buf: std.bytes.Bytes, max: u64) -> u64 needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    let r = std.sys.Net.recv_upto(fd, mut buf, max) ?? 0u64
+    let back = std.os.into_raw(move fd)
+    r
+}
+
+fn fd_send(raw: i32, tx: std.bytes.Bytes, from: u64) -> u64 needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    let r = std.sys.Net.send_from(fd, tx, from) ?? 0u64
+    let back = std.os.into_raw(move fd)
+    r
+}
+
+fn read_be16(d: [u8], at: u64) -> u16 {
+    ((d[at].to_u16() << 8u16) | d[at + 1u64].to_u16())
+}
+
+fn read_be32(d: [u8], at: u64) -> u32 {
+    ((d[at].to_u64() << 24u64)
+        | (d[at + 1u64].to_u64() << 16u64)
+        | (d[at + 2u64].to_u64() << 8u64)
+        | d[at + 3u64].to_u64()).to_u32()
+}
+
+fn normalize_address(addr: str) -> str {
+    if addr.contains("://") {
+        let start = addr.find("://") ?? 0u64
+        let rest = start + 3u64
+        let slash = addr.find_from("/", rest) ?? addr.len()
+        if slash < addr.len() {
+            return addr[slash + 1u64..addr.len()].clone()
+        }
+        return ""
+    }
+    if addr.starts_with("/") {
+        return addr[1u64..addr.len()].clone()
+    }
+    addr.clone()
+}
+
+fn addr_of_terminus(v: Val) -> str {
+    match v {
+        Val.Described(_, inner) => {
+            match inner {
+                Val.List(items) => {
+                    if items.is_empty() { return "" }
+                    match items[0] {
+                        Val.Str(s) => return s.clone(),
+                        Val.Symbol(s) => return s.clone(),
+                        Val.Binary(b) => {
+                            return std.text.from_utf8_lossy(b.view_of())
+                        }
+                        _ => return ""
+                    }
+                }
+                _ => return ""
+            }
+        }
+        _ => return ""
+    }
+}
+
+fn fld(fields: Vec<Val>, idx: u64) -> Val {
+    if idx < fields.len() { fields[idx].clone() } else { Val.Null }
+}
+
+fn field_u64(v: Val) -> u64 {
+    val_as_u64(v) ?? 0u64
+}
+
+fn field_u32(v: Val) -> u32 {
+    (val_as_u64(v) ?? 0u64).to_u32()
+}
+
+fn field_bool(v: Val) -> bool {
+    val_as_bool(v)
+}
+
+fn val_text(v: Val) -> str {
+    match v {
+        Val.Str(s) => s.clone(),
+        Val.Symbol(s) => s.clone(),
+        Val.Binary(b) => std.text.from_utf8_lossy(b.view_of()),
+        _ => ""
+    }
+}
+
+// ---- Frame construction ---------------------------------------------------
+
+fn append_raw(mut c: Conn, data: Vec<u8>) {
+    c.outbuf.push_bytes(data.view_of())
+}
+
+fn append_frame(mut c: Conn, channel: u16, sasl: bool, code: u64, fields: Vec<Val>, payload: Vec<u8>) {
+    let f = encode_performative(code, fields, payload, channel, sasl)
+    c.outbuf.push_bytes(f.view_of())
+}
+
+fn source_with_session(source: Val, sid: str) -> Val {
+    let src = source.clone()
+    match src {
+        Val.Described(desc, inner) => {
+            match inner {
+                Val.List(items) => {
+                    let fields = items
+                    while fields.len() < 8u64 {
+                        fields.push(Val.Null)
+                    }
+                    let pairs = Vec.new<(Val, Val)>()
+                    match fields[7].clone() {
+                        Val.Map(existing) => {
+                            let replaced = false
+                            for p in move existing {
+                                if val_text(p.0.clone()) == "com.microsoft:session-filter" {
+                                    pairs.push((p.0, Val.Str(sid.clone())))
+                                    replaced = true
+                                } else {
+                                    pairs.push(p)
+                                }
+                            }
+                            if !replaced {
+                                pairs.push((Val.Symbol("com.microsoft:session-filter"), Val.Str(sid.clone())))
+                            }
+                        }
+                        _ => {
+                            pairs.push((Val.Symbol("com.microsoft:session-filter"), Val.Str(sid.clone())))
+                        }
+                    }
+                    fields[7] = Val.Map(move pairs)
+                    Val.Described(desc, Val.List(move fields))
+                }
+                other => Val.Described(desc, other)
+            }
+        }
+        other => other
+    }
+}
+
+fn send_attach_response_ex(mut c: Conn, channel: u16, fields: Vec<Val>, role_client: bool, outgoing_settle: bool, sid: Option<str>, session_expiry_ms: i64) {
+    let name = fld(fields, 0u64)
+    let handle = field_u32(fld(fields, 1u64))
+    let source = fld(fields, 5u64)
+    let target = fld(fields, 6u64)
+    let source_out = match sid {
+        Option.Some(s) => source_with_session(source, s)
+        Option.None => source
+    }
+    let out = Vec.with_capacity<Val>(14u64)
+    out.push(name)
+    out.push(Val.Uint(handle))
+    out.push(Val.Bool(!role_client))
+    out.push(Val.Ubyte(if outgoing_settle { 1u8 } else { 0u8 }))
+    out.push(Val.Ubyte(if outgoing_settle { 0u8 } else { 1u8 }))
+    out.push(source_out)
+    out.push(target)
+    out.push(Val.Null)
+    out.push(Val.Null)
+    if role_client {
+        out.push(Val.Uint(0u32))
+    } else {
+        out.push(Val.Null)
+    }
+    out.push(Val.Ulong(65536u64))
+    out.push(Val.Null)
+    out.push(Val.Null)
+    let props = Vec.new<(Val, Val)>()
+    if session_expiry_ms > 0i64 {
+        let ticks = session_expiry_ms * 10000i64 + 621355968000000000i64
+        props.push((Val.Symbol("com.microsoft:locked-until-utc"), Val.Long(ticks)))
+    }
+    out.push(Val.Map(move props))
+    append_frame(mut c, channel, false, 0x12u64, out, Vec.new<u8>())
+}
+
+fn send_attach_response(mut c: Conn, channel: u16, fields: Vec<Val>, role_client: bool, outgoing_settle: bool) {
+    send_attach_response_ex(mut c, channel, fields, role_client, outgoing_settle, Option.None, 0i64)
+}
+
+fn error_value(condition: str, desc: str) -> Val {
+    let items = Vec.new<Val>()
+    items.push(Val.Symbol(condition.clone()))
+    items.push(Val.Str(desc.clone()))
+    items.push(Val.Null)
+    Val.Described(Val.Ulong(0x1du64), Val.List(move items))
+}
+
+fn send_detach_error(mut c: Conn, channel: u16, handle: u32, condition: str, desc: str) {
+    let out = Vec.new<Val>()
+    out.push(Val.Uint(handle))
+    out.push(Val.Bool(true))
+    out.push(error_value(condition, desc))
+    append_frame(mut c, channel, false, 0x16u64, out, Vec.new<u8>())
+}
+
+fn send_attach_reject(mut c: Conn, channel: u16, fields: Vec<Val>, role_client: bool, outgoing_settle: bool, condition: str, desc: str) {
+    let name = fld(fields, 0u64)
+    let handle = field_u32(fld(fields, 1u64))
+    // An attach response without source/target makes the client keep waiting for a
+    // terminal link outcome; the following detach error delivers the real condition.
+    let out = Vec.with_capacity<Val>(14u64)
+    out.push(name)
+    out.push(Val.Uint(handle))
+    out.push(Val.Bool(!role_client))
+    out.push(Val.Ubyte(if outgoing_settle { 1u8 } else { 0u8 }))
+    out.push(Val.Ubyte(if outgoing_settle { 0u8 } else { 1u8 }))
+    out.push(Val.Null)
+    out.push(Val.Null)
+    out.push(Val.Null)
+    out.push(Val.Null)
+    if role_client {
+        out.push(Val.Uint(0u32))
+    } else {
+        out.push(Val.Null)
+    }
+    out.push(Val.Ulong(65536u64))
+    out.push(Val.Null)
+    out.push(Val.Null)
+    out.push(Val.Map(Vec.new<(Val, Val)>()))
+    append_frame(mut c, channel, false, 0x12u64, out, Vec.new<u8>())
+    send_detach_error(mut c, channel, handle, condition, desc)
+}
+
+fn accepted_state() -> Val {
+    Val.Described(Val.Ulong(0x24u64), Val.List(Vec.new<Val>()))
+}
+
+fn rejected_ok_state() -> Val {
+    let items = Vec.new<Val>()
+    items.push(Val.Null)
+    Val.Described(Val.Ulong(0x25u64), Val.List(move items))
+}
+
+fn rejected_error_state(condition: str, desc: str) -> Val {
+    let items = Vec.new<Val>()
+    items.push(error_value(condition, desc))
+    Val.Described(Val.Ulong(0x25u64), Val.List(move items))
+}
+
+fn send_disposition_reply(mut c: Conn, channel: u16, delivery_id: u64, state: Val) {
+    let reply = Vec.new<Val>()
+    reply.push(Val.Bool(false))
+    reply.push(Val.Uint(delivery_id.to_u32()))
+    reply.push(Val.Null)
+    reply.push(Val.Bool(true))
+    reply.push(state.clone())
+    append_frame(mut c, channel, false, 0x15u64, reply, Vec.new<u8>())
+}
+
+fn uuid_token_from_tag(tag: Vec<u8>) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(16u64)
+    if tag.len() == 16u64 {
+        out.push(tag[3])
+        out.push(tag[2])
+        out.push(tag[1])
+        out.push(tag[0])
+        out.push(tag[5])
+        out.push(tag[4])
+        out.push(tag[7])
+        out.push(tag[6])
+        let j = 8u64
+        while j < 16u64 {
+            out.push(tag[j])
+            j += 1u64
+        }
+    } else {
+        for b in tag {
+            out.push(b)
+        }
+    }
+    out
+}
+
+fn send_accepted_disposition(mut c: Conn, channel: u16, delivery_id: u64) {
+    let st = Val.Described(Val.Ulong(0x24u64), Val.List(Vec.new<Val>()))
+    let fields = Vec.with_capacity<Val>(6u64)
+    fields.push(Val.Bool(true))
+    fields.push(Val.Uint(delivery_id.to_u32()))
+    fields.push(Val.Null)
+    fields.push(Val.Bool(true))
+    fields.push(move st)
+    fields.push(Val.Null)
+    append_frame(mut c, channel, false, 0x15u64, fields, Vec.new<u8>())
+}
+
+fn transfer_fields(handle: u32, delivery_id: u64, tag: Vec<u8>, settled: bool) -> Vec<Val> {
+    let fields = Vec.with_capacity<Val>(11u64)
+    fields.push(Val.Uint(handle))
+    fields.push(Val.Uint(delivery_id.to_u32()))
+    fields.push(Val.Binary(tag.clone()))
+    fields.push(Val.Uint(0u32))
+    fields.push(Val.Bool(settled))
+    fields.push(Val.Bool(false))
+    fields.push(Val.Null)
+    fields.push(Val.Null)
+    fields.push(Val.Null)
+    fields.push(Val.Null)
+    fields.push(Val.Null)
+    fields
+}
+
+// ---- Broker connection helpers -------------------------------------------
+
+fn find_session_idx(c: Conn, channel: u16) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < c.sessions.len() {
+        if c.sessions[i].channel == channel {
+            return Option.Some(i)
+        }
+        i = i + 1u64
+    }
+    Option.None
+}
+
+fn find_link_idx(s: SessionState, handle: u32) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < s.links.len() {
+        if s.links[i].handle == handle {
+            return Option.Some(i)
+        }
+        i = i + 1u64
+    }
+    Option.None
+}
+
+fn route_kind(address: str) -> (str, str, bool, bool) {
+    // returns (entity, route, is_cbs, is_mgmt)
+    let path = normalize_address(address)
+    if path == "$$cbs" {
+        return ("", "$$cbs", true, false)
+    }
+    if path == "$$management" {
+        return ("", "$$management", false, true)
+    }
+    if path.ends_with("/$$management") {
+        let cut = path.len() - 12u64
+        let ent = path[0u64..cut].clone()
+        return (ent, path, false, true)
+    }
+    if path.ends_with("/$$management") || path.contains("/$$management") {
+        return (path.clone(), path, false, true)
+    }
+    return (path.clone(), path, false, false)
+}
+
+fn queue_response(mut c: Conn, channel: u16, route: str, payload: Vec<u8>) {
+    let si = find_session_idx(c, channel) ?? { return }
+    let li: u64 = 0u64
+    while li < c.sessions[si].links.len() {
+        if c.sessions[si].links[li].role_client && c.sessions[si].links[li].route == route {
+            c.sessions[si].links[li].pending.push(payload.clone())
+            return
+        }
+        li = li + 1u64
+    }
+    // fall back: any receiver link on the session if exact route did not match
+    li = 0u64
+    while li < c.sessions[si].links.len() {
+        if c.sessions[si].links[li].role_client {
+            c.sessions[si].links[li].pending.push(payload.clone())
+            return
+        }
+        li = li + 1u64
+    }
+}
+
+// ---- Management / CBS message handling -----------------------------------
+
+fn handle_cbs_request(mut c: Conn, channel: u16, route: str, payload: Vec<u8>) {
+    let raw = payload.clone()
+    let sec = parse_sections(raw) ?? {
+        return
+    }
+    let corr = sec_message_id(sec)
+    let resp = build_response_message(corr, 200, "OK", Val.Null)
+    queue_response(mut c, channel, route, resp)
+}
+
+fn extract_lock_tokens(v: Option<Val>) -> Vec<Vec<u8>> {
+    let out = Vec.new<Vec<u8>>()
+    match v {
+        Option.Some(inner) => {
+            match inner.clone() {
+                Val.List(items) => {
+                    for it in move items {
+                        match val_as_bytes(it) {
+                            Option.Some(bs) => out.push(bs)
+                            Option.None => {}
+                        }
+                    }
+                }
+                Val.Array(items) => {
+                    for it in move items {
+                        match val_as_bytes(it) {
+                            Option.Some(bs) => out.push(bs)
+                            Option.None => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Option.None => {}
+    }
+    out
+}
+
+fn handle_mgmt_request(mut c: Conn, mut b: Broker, channel: u16, route: str, entity: str, payload: Vec<u8>) {
+    let raw = payload.clone()
+    let sec = parse_sections(raw) ?? { return }
+    let corr = sec_message_id(sec)
+    let op = match sec_app(sec, "operation") {
+        Option.Some(v) => val_text(v)
+        Option.None => ""
+    }
+    if op == "put-token" {
+        let resp = build_response_message(corr, 200, "OK", Val.Null)
+        queue_response(mut c, channel, route, resp)
+        return
+    }
+    if op == "com.microsoft:peek-message" {
+        let from_seq = match sec_value_field(sec, "from-sequence-number") {
+            Option.Some(v) => field_u64(v)
+            Option.None => 1u64
+        }
+        let max_count = match sec_value_field(sec, "message-count") {
+            Option.Some(v) => field_u64(v)
+            Option.None => 1u64
+        }
+        let msgs = peek_from(b, entity, from_seq, max_count)
+        let list = Vec.new<Val>()
+        for m in msgs {
+            let mp = Vec.new<(Val, Val)>()
+            let annotated = annotate_delivery(m.payload.clone(), m.id, m.enqueued_ms, 0i64, m.delivery_count)
+            mp.push((Val.Str("message"), Val.Binary(move annotated)))
+            list.push(Val.Map(move mp))
+        }
+        let pairs = Vec.new<(Val, Val)>()
+        pairs.push((Val.Str("messages"), Val.List(move list)))
+        let resp = build_response_message(corr, 200, "OK", Val.Map(move pairs))
+        queue_response(mut c, channel, route, resp)
+        return
+    }
+    if op == "com.microsoft:renew-lock" {
+        let tokens = extract_lock_tokens(sec_value_field(sec, "lock-tokens"))
+        if tokens.len() == 0u64 {
+            let resp = build_error_response(corr, 400, "Missing lock tokens.", "com.microsoft:argument-error")
+            queue_response(mut c, channel, route, resp)
+            return
+        }
+        let now = b.now_ms
+        let hits = Vec.new<u64>()
+        let invalid = false
+        let ti = 0u64
+        while ti < tokens.len() {
+            let tok = tokens[ti].clone()
+            let found: Option<u64> = Option.None
+            let ui = 0u64
+            while ui < c.unsettled.len() {
+                if !c.unsettled[ui].released && c.unsettled[ui].lost_condition == "" {
+                    let canon = uuid_token_from_tag(c.unsettled[ui].delivery_tag.clone())
+                    if canon == tok {
+                        found = Option.Some(ui)
+                        break
+                    }
+                }
+                ui += 1u64
+            }
+            match found {
+                Option.Some(idx) => hits.push(idx)
+                Option.None => {
+                    invalid = true
+                    break
+                }
+            }
+            ti += 1u64
+        }
+        if invalid {
+            let resp = build_error_response(corr, 410, "The message lock has expired.", "com.microsoft:message-lock-lost")
+            queue_response(mut c, channel, route, resp)
+            return
+        }
+        let exps = Vec.new<Val>()
+        let hi = 0u64
+        while hi < hits.len() {
+            let idx = hits[hi]
+            let new_exp = now + b.lock_ms
+            c.unsettled[idx].lock_expires_at_ms = new_exp
+            exps.push(Val.Timestamp(new_exp))
+            hi += 1u64
+        }
+        let pairs = Vec.new<(Val, Val)>()
+        pairs.push((Val.Str("expirations"), Val.List(move exps)))
+        let resp = build_response_message(corr, 200, "OK", Val.Map(move pairs))
+        queue_response(mut c, channel, route, resp)
+        return
+    }
+    if op == "com.microsoft:renew-session-lock" {
+        let sid = match sec_value_field(sec, "session-id") {
+            Option.Some(v) => val_text(v)
+            Option.None => ""
+        }
+        let exp = renew_session(mut b, entity, sid)
+        if exp <= 0i64 {
+            let resp = build_error_response(corr, 410, "The session lock has expired.", "com.microsoft:session-lock-lost")
+            queue_response(mut c, channel, route, resp)
+            return
+        }
+        let pairs = Vec.new<(Val, Val)>()
+        pairs.push((Val.Str("expiration"), Val.Timestamp(exp)))
+        let resp = build_response_message(corr, 200, "OK", Val.Map(move pairs))
+        queue_response(mut c, channel, route, resp)
+        return
+    }
+    if op == "com.microsoft:update-disposition" {
+        let tokens = extract_lock_tokens(sec_value_field(sec, "lock-tokens"))
+        let status = match sec_value_field(sec, "disposition-status") {
+            Option.Some(v) => val_text(v)
+            Option.None => ""
+        }
+        let dl_reason = match sec_value_field(sec, "deadletter-reason") {
+            Option.Some(v) => val_text(v)
+            Option.None => ""
+        }
+        let dl_desc = match sec_value_field(sec, "deadletter-description") {
+            Option.Some(v) => val_text(v)
+            Option.None => ""
+        }
+        let sid = match sec_value_field(sec, "session-id") {
+            Option.Some(v) => val_text(v)
+            Option.None => ""
+        }
+        if tokens.len() == 0u64 {
+            let resp = build_error_response(corr, 400, "Missing lock tokens.", "com.microsoft:argument-error")
+            queue_response(mut c, channel, route, resp)
+            return
+        }
+        let ti = 0u64
+        while ti < tokens.len() {
+            let tok = tokens[ti].clone()
+            let found: Option<u64> = Option.None
+            let ui = 0u64
+            while ui < c.unsettled.len() {
+                let canon = uuid_token_from_tag(c.unsettled[ui].delivery_tag.clone())
+                if canon == tok {
+                    found = Option.Some(ui)
+                    break
+                }
+                ui += 1u64
+            }
+            match found {
+                Option.None => {
+                    let cond = if sid != "" { "com.microsoft:session-lock-lost" } else { "com.microsoft:message-lock-lost" }
+                    let resp = build_error_response(corr, 410, "The lock has expired.", cond)
+                    queue_response(mut c, channel, route, resp)
+                    return
+                }
+                Option.Some(idx) => {
+                    if c.unsettled[idx].released || c.unsettled[idx].lost_condition != "" {
+                        let cond = if c.unsettled[idx].lost_condition != "" { c.unsettled[idx].lost_condition.clone() } else if sid != "" { "com.microsoft:session-lock-lost" } else { "com.microsoft:message-lock-lost" }
+                        let resp = build_error_response(corr, 410, "The lock has expired.", cond)
+                        queue_response(mut c, channel, route, resp)
+                        return
+                    }
+                    if status == "completed" {
+                        let _removed = c.unsettled.swap_remove(idx) ?? { break }
+                    } else if status == "abandoned" || status == "defered" {
+                        let inf = c.unsettled.swap_remove(idx) ?? { break }
+                        requeue(mut b, inf.entity, inf.msg, false)
+                    } else if status == "suspended" {
+                        let inf = c.unsettled.swap_remove(idx) ?? { break }
+                        dead_letter(mut b, inf.entity, inf.msg, dl_reason.clone(), dl_desc.clone())
+                    } else {
+                        let resp = build_error_response(corr, 400, "Unknown disposition status.", "com.microsoft:argument-error")
+                        queue_response(mut c, channel, route, resp)
+                        return
+                    }
+                }
+            }
+            ti += 1u64
+        }
+        let pairs = Vec.new<(Val, Val)>()
+        let resp = build_response_message(corr, 200, "OK", Val.Map(move pairs))
+        queue_response(mut c, channel, route, resp)
+        return
+    }
+    if op == "com.microsoft:schedule-message" {
+        let ids = Vec.new<Val>()
+        match sec_value_field(sec, "messages") {
+            Option.Some(v) => {
+                match v {
+                    Val.List(items) => {
+                        for it in items {
+                            match map_get(it.clone(), "message") {
+                                Option.Some(rawv) => {
+                                    match rawv {
+                                        Val.Binary(raw) => {
+                                            let due = scheduled_due_ms(raw.clone()) ?? 0i64
+                                            let id = schedule_message(mut b, entity, raw, due)
+                                            ids.push(Val.Long(id.to_i64()))
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                Option.None => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Option.None => {}
+        }
+        let pairs = Vec.new<(Val, Val)>()
+        pairs.push((Val.Str("sequence-numbers"), Val.List(move ids)))
+        let resp = build_response_message(corr, 200, "OK", Val.Map(move pairs))
+        queue_response(mut c, channel, route, resp)
+        return
+    }
+    if op == "com.microsoft:cancel-scheduled-message" {
+        match sec_value_field(sec, "sequence-numbers") {
+            Option.Some(v) => {
+                match v {
+                    Val.List(items) => {
+                        for it in items {
+                            let sn_opt = val_as_u64(it)
+                            if sn_opt is .Some(sn) {
+                                let _ = cancel_scheduled(mut b, sn)
+                            }
+                        }
+                    }
+                    Val.Array(items) => {
+                        for it in items {
+                            let sn_opt = val_as_u64(it)
+                            if sn_opt is .Some(sn) {
+                                let _ = cancel_scheduled(mut b, sn)
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Option.None => {}
+        }
+        let pairs = Vec.new<(Val, Val)>()
+        let resp = build_response_message(corr, 200, "OK", Val.Map(move pairs))
+        queue_response(mut c, channel, route, resp)
+        return
+    }
+    // Default management success with an empty map body.
+    let pairs = Vec.new<(Val, Val)>()
+    let resp = build_response_message(corr, 200, "OK", Val.Map(move pairs))
+    queue_response(mut c, channel, route, resp)
+}
+
+// ---- Incoming transfer handling ------------------------------------------
+
+fn complete_incoming_transfer(mut c: Conn, mut b: Broker, channel: u16, si: u64, li: u64, delivery_id: u64, tag: Vec<u8>, settled: bool, payload: Vec<u8>, msg_format: u64) {
+    let role_client = c.sessions[si].links[li].role_client
+    let route = c.sessions[si].links[li].route.clone()
+    let entity = c.sessions[si].links[li].entity.clone()
+    let is_cbs = c.sessions[si].links[li].is_cbs
+    let is_mgmt = c.sessions[si].links[li].is_mgmt
+    if role_client {
+        // Client sent on a link where it is receiver? Protocol misuse; ignore.
+        return
+    }
+    if is_cbs {
+        handle_cbs_request(mut c, channel, route, payload)
+    } else if is_mgmt {
+        handle_mgmt_request(mut c, mut b, channel, route, entity, payload)
+    } else {
+        if msg_format == 0x80013700u64 {
+            for part in split_batch(payload) {
+                enqueue(mut b, entity, part)
+            }
+        } else {
+            enqueue(mut b, entity, payload)
+        }
+    }
+    if !settled {
+        send_accepted_disposition(mut c, channel, delivery_id)
+    }
+    let _ = tag
+}
+
+fn handle_transfer(mut c: Conn, mut b: Broker, channel: u16, fields: Vec<Val>, payload: Vec<u8>) {
+    let si = find_session_idx(c, channel) ?? { return }
+    let handle = field_u32(fld(fields, 0u64))
+    let li = find_link_idx(c.sessions[si], handle) ?? { return }
+    let did_v = fld(fields, 1u64)
+    let did = field_u64(did_v)
+    let tag_v = fld(fields, 2u64)
+    let tag = val_as_bytes(tag_v) ?? Vec.new<u8>()
+    let settled = field_bool(fld(fields, 4u64))
+    let more = field_bool(fld(fields, 5u64))
+    let msg_format = field_u64(fld(fields, 3u64))
+    if !c.sessions[si].links[li].partial_active {
+        c.sessions[si].links[li].partial_active = true
+        c.sessions[si].links[li].partial_delivery_id = did
+        c.sessions[si].links[li].partial_tag = tag
+        c.sessions[si].links[li].partial_settled = settled
+        c.sessions[si].links[li].partial_format = msg_format
+        c.sessions[si].links[li].partial.clear()
+    }
+    let tmp = c.sessions[si].links[li].partial.view_of().to_vec()
+    let _ = tmp
+    // append without aliasing two fields
+    let p = payload.clone()
+    c.sessions[si].links[li].partial.push_bytes(p.view_of())
+    if !more {
+        let final_payload = c.sessions[si].links[li].partial.view_of().to_vec()
+        let fdid = c.sessions[si].links[li].partial_delivery_id
+        let ftag = c.sessions[si].links[li].partial_tag.clone()
+        let fsettled = c.sessions[si].links[li].partial_settled
+        let fformat = c.sessions[si].links[li].partial_format
+        c.sessions[si].links[li].partial_active = false
+        c.sessions[si].links[li].partial.clear()
+        complete_incoming_transfer(mut c, mut b, channel, si, li, fdid, ftag, fsettled, final_payload, fformat)
+    }
+}
+
+// ---- Client dispositions --------------------------------------------------
+
+fn rejected_details(inner: Val) -> (str, str) {
+    let reason: str = ""
+    let desc: str = ""
+    match inner {
+        Val.List(items) => {
+            if !items.is_empty() {
+                match items[0] {
+                    Val.Described(_, errv) => {
+                        match errv {
+                            Val.List(ef) => {
+                                if ef.len() > 1u64 {
+                                    desc = val_text(ef[1].clone())
+                                }
+                                if ef.len() > 2u64 {
+                                    match ef[2] {
+                                        Val.Map(pairs) => {
+                                            for p in pairs {
+                                                let k = val_text(p.0.clone())
+                                                if k == "DeadLetterReason" {
+                                                    reason = val_text(p.1.clone())
+                                                }
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    (reason, desc)
+}
+
+fn settle_one(mut c: Conn, mut b: Broker, channel: u16, delivery_id: u64, outcome: u64, modified: Val) -> str {
+    let idx_opt = {
+        let found: Option<u64> = Option.None
+        let i: u64 = 0u64
+        while i < c.unsettled.len() {
+            if c.unsettled[i].channel == channel && c.unsettled[i].delivery_id == delivery_id {
+                found = Option.Some(i)
+                break
+            }
+            i = i + 1u64
+        }
+        found
+    }
+    let idx = match idx_opt {
+        Option.Some(v) => v
+        Option.None => return "com.microsoft:message-lock-lost"
+    }
+    let inf = c.unsettled.swap_remove(idx) ?? { return "com.microsoft:message-lock-lost" }
+    if inf.released || inf.lost_condition != "" {
+        if inf.lost_condition != "" { return inf.lost_condition }
+        return "com.microsoft:message-lock-lost"
+    }
+    if outcome == 0x24u64 {
+        // accepted: complete, drop
+        return ""
+    }
+    if outcome == 0x25u64 {
+        let details = rejected_details(modified.clone())
+        dead_letter(mut b, inf.entity, inf.msg, details.0, details.1)
+        return ""
+    }
+    if outcome == 0x27u64 {
+        requeue(mut b, inf.entity, inf.msg, false)
+        return ""
+    }
+    // Released or unknown: make available again.
+    requeue(mut b, inf.entity, inf.msg, false)
+    ""
+}
+
+fn handle_disposition(mut c: Conn, mut b: Broker, channel: u16, fields: Vec<Val>) {
+    if !field_bool(fld(fields, 0u64)) { return }
+    let first = field_u64(fld(fields, 1u64))
+    let last_v = fld(fields, 2u64)
+    let last = match val_as_u64(last_v) {
+        Option.Some(v) => v
+        Option.None => first
+    }
+    let settled_in = field_bool(fld(fields, 3u64))
+    let state = fld(fields, 4u64)
+    let outcome: u64 = 0x26u64
+    let modified: Val = Val.Null
+    match state.clone() {
+        Val.Described(d, inner) => {
+            outcome = match d {
+                Val.Ulong(u) => u,
+                Val.Uint(u) => u.to_u64(),
+                _ => 0x26u64
+            }
+            modified = inner
+        }
+        _ => {}
+    }
+    let id = first
+    while id <= last {
+        let lost = settle_one(mut c, mut b, channel, id, outcome, modified.clone())
+        if !settled_in {
+            let reply_state = if lost != "" {
+                rejected_error_state(lost, "The message lock has expired.")
+            } else if outcome == 0x25u64 {
+                rejected_ok_state()
+            } else if outcome == 0x24u64 {
+                accepted_state()
+            } else {
+                state.clone()
+            }
+            send_disposition_reply(mut c, channel, id, reply_state)
+        }
+        if id == last { break }
+        id = id + 1u64
+    }
+}
+
+// ---- Pump outgoing deliveries --------------------------------------------
+
+fn expire_inflight(mut c: Conn, mut b: Broker) {
+    let i = 0u64
+    while i < c.unsettled.len() {
+        if !c.unsettled[i].released {
+            let sid = c.unsettled[i].msg.session_id.clone()
+            let msg_exp = c.unsettled[i].msg.expires_at_ms
+            let lock_exp = c.unsettled[i].lock_expires_at_ms
+            let ttl_expired = msg_exp > 0i64 && msg_exp <= b.now_ms
+            let lock_expired = sid == "" && lock_exp > 0i64 && lock_exp <= b.now_ms
+            if ttl_expired || lock_expired {
+                let entity = c.unsettled[i].entity.clone()
+                let msg = c.unsettled[i].msg.clone()
+                c.unsettled[i].released = true
+                c.unsettled[i].lost_condition = "com.microsoft:message-lock-lost".clone()
+                if !ttl_expired {
+                    requeue(mut b, entity, msg, false)
+                }
+            }
+        }
+        i += 1u64
+    }
+}
+
+fn expire_session_links(mut c: Conn, mut b: Broker) -> Vec<Vec<u8>> {
+    let frames = Vec.new<Vec<u8>>()
+    let lost = Vec.new<(u16, u32)>()
+    let conn_id = c.id
+    let si = 0u64
+    while si < c.sessions.len() {
+        let ch = c.sessions[si].channel
+        let li = 0u64
+        while li < c.sessions[si].links.len() {
+            if !c.sessions[si].links[li].detached && c.sessions[si].links[li].is_session {
+                let entity = c.sessions[si].links[li].entity.clone()
+                let sid = c.sessions[si].links[li].session_filter.clone()
+                let h = c.sessions[si].links[li].handle
+                if entity != "" && sid != "" {
+                    if !session_owned_by(b, entity.clone(), sid.clone(), conn_id, ch, h) {
+                        lost.push((ch, h))
+                    }
+                }
+            }
+            li += 1u64
+        }
+        si += 1u64
+    }
+    let k = 0u64
+    while k < lost.len() {
+        let ch = lost[k].0
+        let h = lost[k].1
+        match find_session_idx(c, ch) {
+            Option.Some(sidx) => {
+                match find_link_idx(c.sessions[sidx], h) {
+                    Option.Some(lidx) => {
+                        c.sessions[sidx].links[lidx].detached = true
+                    }
+                    Option.None => {}
+                }
+            }
+            Option.None => {}
+        }
+        let ui = 0u64
+        while ui < c.unsettled.len() {
+            if !c.unsettled[ui].released && c.unsettled[ui].channel == ch && c.unsettled[ui].link_handle == h {
+                let ent = c.unsettled[ui].entity.clone()
+                let msg = c.unsettled[ui].msg.clone()
+                c.unsettled[ui].released = true
+                c.unsettled[ui].lost_condition = "com.microsoft:session-lock-lost".clone()
+                requeue(mut b, ent, msg, false)
+            }
+            ui += 1u64
+        }
+        let out = Vec.new<Val>()
+        out.push(Val.Uint(h))
+        out.push(Val.Bool(true))
+        out.push(error_value("com.microsoft:session-lock-lost", "The session lock has expired."))
+        frames.push(encode_performative(0x16u64, out, Vec.new<u8>(), ch, false))
+        k += 1u64
+    }
+    frames
+}
+
+fn pump_conn(mut c: Conn, mut b: Broker) {
+    expire_inflight(mut c, mut b)
+    let session_frames = expire_session_links(mut c, mut b)
+    let frames = Vec.new<Vec<u8>>()
+    let incoming = Vec.new<InFlight>()
+    let conn_id = c.id
+    for s in mut c.sessions {
+        let ch = s.channel
+        let li: u64 = 0u64
+        while li < s.links.len() {
+            if !s.links[li].detached && s.links[li].role_client {
+                let h = s.links[li].handle
+                let is_cbs = s.links[li].is_cbs
+                let is_mgmt = s.links[li].is_mgmt
+                let entity = s.links[li].entity.clone()
+                // direct responses (CBS / management) always go settled
+                while s.links[li].pending.len() > 0u64 && s.links[li].credit > 0u32 {
+                    let payload = s.links[li].pending.remove(0u64) ?? { break }
+                    let did = s.next_out_id
+                    s.next_out_id = s.next_out_id + 1u64
+                    let tag = make_bytes_16(did + 1000000u64)
+                    let fields = transfer_fields(h, did, tag, true)
+                    frames.push(encode_performative(0x14u64, fields, payload, ch, false))
+                    s.links[li].credit = s.links[li].credit - 1u32
+                }
+                if !is_cbs && !is_mgmt && entity != "" {
+                    let is_sess = s.links[li].is_session
+                    while s.links[li].credit > 0u32 {
+                        if is_sess && s.links[li].session_filter == "" {
+                            match choose_available_session(b, entity.clone()) {
+                                Option.Some(sid) => {
+                                    if acquire_session(mut b, entity.clone(), sid.clone(), conn_id, ch, h) {
+                                        s.links[li].session_filter = sid.clone()
+                                    } else {
+                                        break
+                                    }
+                                }
+                                Option.None => { break }
+                            }
+                        }
+                        let sfilt = s.links[li].session_filter.clone()
+                        let maybe = pop_matching(mut b, entity.clone(), sfilt, is_sess)
+                        match maybe {
+                            Option.None => { break }
+                            Option.Some(msg) => {
+                                let is_session_msg = msg.session_id != ""
+                                let lock_until = if is_session_msg { 0i64 } else { b.now_ms + b.lock_ms }
+                                let out_payload = annotate_delivery(msg.payload.clone(), msg.id, msg.enqueued_ms, lock_until, msg.delivery_count)
+                                let did = s.next_out_id
+                                s.next_out_id = s.next_out_id + 1u64
+                                let tag = make_bytes_16(c.next_tag)
+                                c.next_tag = c.next_tag + 1u64
+                                let settle = s.links[li].outgoing_settle
+                                let fields = transfer_fields(h, did, tag.clone(), settle)
+                                frames.push(encode_performative(0x14u64, fields, out_payload, ch, false))
+                                s.links[li].credit = s.links[li].credit - 1u32
+                                if !settle {
+                                    incoming.push(InFlight {
+                                        channel: ch
+                                        delivery_id: did
+                                        delivery_tag: tag
+                                        link_handle: h
+                                        entity: entity.clone()
+                                        msg: move msg
+                                        lock_expires_at_ms: lock_until
+                                        released: false
+                                        lost_condition: "".clone()
+                                    })
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            li = li + 1u64
+        }
+    }
+    for f in frames {
+        c.outbuf.push_bytes(f.view_of())
+    }
+    for f in session_frames {
+        c.outbuf.push_bytes(f.view_of())
+    }
+    for inf in move incoming {
+        c.unsettled.push(move inf)
+    }
+}
+
+// ---- Frame dispatch -------------------------------------------------------
+
+fn handle_begin(mut c: Conn, channel: u16) {
+    if find_session_idx(c, channel).is_none() {
+        c.sessions.push(SessionState { channel: channel, next_out_id: 0u64, links: Vec.new<LinkState>() })
+    }
+    let fields = Vec.with_capacity<Val>(8u64)
+    fields.push(Val.Ushort(channel))
+    fields.push(Val.Uint(0u32))
+    fields.push(Val.Uint(5000u32))
+    fields.push(Val.Uint(5000u32))
+    fields.push(Val.Uint(4294967295u32))
+    fields.push(Val.Null)
+    fields.push(Val.Null)
+    fields.push(Val.Null)
+    append_frame(mut c, channel, false, 0x11u64, fields, Vec.new<u8>())
+}
+
+fn handle_flow(mut c: Conn, channel: u16, fields: Vec<Val>) {
+    let si = find_session_idx(c, channel) ?? { return }
+    let handle_v = fld(fields, 4u64)
+    let handle_opt = val_as_u64(handle_v)
+    match handle_opt {
+        .None => {}
+        .Some(h64) => {
+            let li_opt = find_link_idx(c.sessions[si], h64.to_u32())
+            match li_opt {
+                .None => {}
+                .Some(li) => {
+                    let credit = field_u32(fld(fields, 6u64))
+                    c.sessions[si].links[li].credit = c.sessions[si].links[li].credit + credit
+                }
+            }
+        }
+    }
+}
+
+fn handle_detach(mut c: Conn, mut b: Broker, channel: u16, fields: Vec<Val>) {
+    let handle = field_u32(fld(fields, 0u64))
+    let closed = field_bool(fld(fields, 1u64))
+    match find_session_idx(c, channel) {
+        Option.Some(si) => {
+            match find_link_idx(c.sessions[si], handle) {
+                Option.Some(li) => {
+                    let ent = c.sessions[si].links[li].entity.clone()
+                    let is_sess = c.sessions[si].links[li].is_session
+                    let sid = c.sessions[si].links[li].session_filter.clone()
+                    c.sessions[si].links[li].detached = true
+                    if is_sess && ent != "" && sid != "" {
+                        release_session(mut b, ent, sid, c.id, channel, handle)
+                    }
+                    let k = 0u64
+                    while k < c.unsettled.len() {
+                        if c.unsettled[k].channel == channel && c.unsettled[k].link_handle == handle {
+                            let inf = c.unsettled.swap_remove(k) ?? { break }
+                            if !inf.released {
+                                requeue(mut b, inf.entity, inf.msg, false)
+                            }
+                        } else {
+                            k += 1u64
+                        }
+                    }
+                }
+                Option.None => {}
+            }
+        }
+        Option.None => {}
+    }
+    let out = Vec.with_capacity<Val>(3u64)
+    out.push(Val.Uint(handle))
+    out.push(Val.Bool(closed))
+    out.push(Val.Null)
+    append_frame(mut c, channel, false, 0x16u64, out, Vec.new<u8>())
+}
+
+fn handle_end(mut c: Conn, channel: u16) {
+    append_frame(mut c, channel, false, 0x17u64, vec_null1(), Vec.new<u8>())
+}
+
+fn vec_null1() -> Vec<Val> {
+    let v = Vec.with_capacity<Val>(1u64)
+    v.push(Val.Null)
+    v
+}
+
+fn handle_close(mut c: Conn) {
+    append_frame(mut c, 0u16, false, 0x18u64, vec_null1(), Vec.new<u8>())
+    c.closing = true
+}
+
+fn handle_open(mut c: Conn, fields: Vec<Val>) {
+    let name = fld(fields, 0u64)
+    let host = fld(fields, 1u64)
+    let out = Vec.with_capacity<Val>(10u64)
+    out.push(Val.Str("servicebus-emulator"))
+    out.push(host)
+    out.push(Val.Uint(65536u32))
+    out.push(Val.Ushort(65535u16))
+    out.push(Val.Null)
+    out.push(Val.Null)
+    out.push(Val.Null)
+    out.push(Val.Null)
+    out.push(Val.Null)
+    out.push(Val.Null)
+    let _ = name
+    append_frame(mut c, 0u16, false, 0x10u64, out, Vec.new<u8>())
+}
+
+fn handle_amqp_body(mut c: Conn, mut b: Broker, channel: u16, ftype: u8, body: Vec<u8>) {
+    let fr = decode_val_body(body) ?? { return }
+    let code = described_code(fr.value) ?? { return }
+    if ftype == 1u8 {
+        // SASL frame
+        if code == 0x41u64 {
+            let out = Vec.with_capacity<Val>(1u64)
+            out.push(Val.Ubyte(0u8))
+            append_frame(mut c, 0u16, true, 0x44u64, out, Vec.new<u8>())
+        }
+        return
+    }
+    let fields = match described_inner(fr.value) {
+        Option.Some(inner) => match inner {
+            Val.List(items) => items
+            _ => Vec.new<Val>()
+        }
+        Option.None => Vec.new<Val>()
+    }
+    match code {
+        0x10u64 => handle_open(mut c, fields)
+        0x11u64 => handle_begin(mut c, channel)
+        0x12u64 => handle_attach_dispatch(mut c, mut b, channel, fields)
+        0x13u64 => handle_flow(mut c, channel, fields)
+        0x14u64 => handle_transfer(mut c, mut b, channel, fields, fr.payload)
+        0x15u64 => handle_disposition(mut c, mut b, channel, fields)
+        0x16u64 => handle_detach(mut c, mut b, channel, fields)
+        0x17u64 => handle_end(mut c, channel)
+        0x18u64 => handle_close(mut c)
+        _ => {}
+    }
+}
+
+fn source_session_filter(source: Val) -> (bool, str) {
+    match source {
+        Val.Described(_, inner) => {
+            match inner {
+                Val.List(sf) => {
+                    if sf.len() <= 7u64 { return (false, "") }
+                    match sf[7] {
+                        Val.Map(pairs) => {
+                            for p in pairs {
+                                let k = val_text(p.0.clone())
+                                if k == "com.microsoft:session-filter" {
+                                    return (true, val_text(p.1.clone()))
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    (false, "")
+                }
+                _ => (false, "")
+            }
+        }
+        _ => (false, "")
+    }
+}
+
+fn handle_attach_dispatch(mut c: Conn, mut b: Broker, channel: u16, fields: Vec<Val>) {
+    let name_v = fld(fields, 0u64)
+    let handle = field_u32(fld(fields, 1u64))
+    let role = field_bool(fld(fields, 2u64))
+    let send_mode = field_u32(fld(fields, 3u64)).to_u8()
+    let rcv_mode = field_u32(fld(fields, 4u64)).to_u8()
+    let source = fld(fields, 5u64)
+    let target = fld(fields, 6u64)
+    let sess = if role { source_session_filter(source.clone()) } else { (false, "") }
+    let addr = if role { addr_of_terminus(source.clone()) } else { addr_of_terminus(target.clone()) }
+    let kind = route_kind(addr)
+    let entity = kind.0
+    let route = kind.1
+    let is_cbs = kind.2
+    let is_mgmt = kind.3
+    let outgoing_settle = if is_cbs || is_mgmt { true } else if rcv_mode == 0u8 { true } else { false }
+    if role && !is_cbs && !is_mgmt && entity != "" {
+        entity_attach(mut b, entity.clone())
+    }
+    let chosen_sid = sess.1.clone()
+    let session_expiry = 0i64
+    if role && sess.0 && !is_cbs && !is_mgmt && entity != "" {
+        if sess.1 == "" {
+            match choose_available_session(b, entity.clone()) {
+                Option.Some(sid) => {
+                    if acquire_session(mut b, entity.clone(), sid.clone(), c.id, channel, handle) {
+                        chosen_sid = sid.clone()
+                        session_expiry = session_expiry_ms(b, entity.clone(), sid.clone())
+                    }
+                }
+                Option.None => {}
+            }
+        } else {
+            if !acquire_session(mut b, entity.clone(), sess.1.clone(), c.id, channel, handle) {
+                send_attach_reject(mut c, channel, fields, role, outgoing_settle, "com.microsoft:session-cannot-be-locked", "The session cannot be locked by another receiver.")
+                return
+            }
+            session_expiry = session_expiry_ms(b, entity.clone(), sess.1.clone())
+        }
+    }
+    let si = match find_session_idx(c, channel) {
+        Option.Some(i) => i
+        Option.None => {
+            c.sessions.push(SessionState { channel: channel, next_out_id: 0u64, links: Vec.new<LinkState>() })
+            c.sessions.len() - 1u64
+        }
+    }
+    let link = LinkState {
+        handle: handle
+        name: val_text(name_v)
+        role_client: role
+        route: route
+        entity: entity.clone()
+        is_cbs: is_cbs
+        is_mgmt: is_mgmt
+        credit: 0u32
+        outgoing_settle: outgoing_settle
+        is_session: sess.0
+        session_filter: chosen_sid.clone()
+        pending: Vec.new<Vec<u8>>()
+        partial: Vec.new<u8>()
+        partial_active: false
+        partial_delivery_id: 0u64
+        partial_tag: Vec.new<u8>()
+        partial_settled: false
+        partial_format: 0u64
+        detached: false
+    }
+    c.sessions[si].links.push(move link)
+    let sid_opt: Option<str> = if sess.0 && chosen_sid != "" { Option.Some(chosen_sid.clone()) } else { Option.None }
+    send_attach_response_ex(mut c, channel, fields, role, outgoing_settle, sid_opt, session_expiry)
+    let _ = send_mode
+}
+
+fn process_conn_buffer(mut c: Conn, mut b: Broker) {
+    let running = true
+    while running {
+        if c.inbuf.len() < 4u64 { break }
+        let first = c.inbuf.view_of()
+        if first[0] == 65u8 && first[1] == 77u8 && first[2] == 81u8 && first[3] == 80u8 {
+            if c.inbuf.len() < 8u64 { break }
+            let arr = c.inbuf.view_of().to_vec()
+            let id = arr[4]
+            let hdr_bytes = c.inbuf.view_of()[0u64..8u64].to_vec()
+            if id == 3u8 {
+                c.outbuf.push_bytes(hdr_bytes.view_of())
+                // SASL mechanisms: ANONYMOUS
+                let mechs = Vec.with_capacity<Val>(1u64)
+                let list = Vec.with_capacity<Val>(1u64)
+                list.push(Val.Symbol("ANONYMOUS"))
+                mechs.push(Val.Array(move list))
+                let sf = encode_performative(0x40u64, mechs, Vec.new<u8>(), 0u16, true)
+                c.outbuf.push_bytes(sf.view_of())
+                c.inbuf.consume(8u64)
+                c.phase = 1u32
+                continue
+            } else if id == 0u8 {
+                c.outbuf.push_bytes(hdr_bytes.view_of())
+                c.inbuf.consume(8u64)
+                c.phase = 2u32
+                continue
+            } else {
+                c.closed = true
+                return
+            }
+        }
+        if c.phase < 1u32 { break }
+        let size = read_be32(c.inbuf.view_of(), 0u64).to_u64()
+        if size < 8u64 || size > 16777216u64 {
+            c.closed = true
+            return
+        }
+        if c.inbuf.len() < size { break }
+        let arr2 = c.inbuf.view_of().to_vec()
+        let ftype = arr2[5]
+        let channel = read_be16(arr2, 6u64)
+        let body = arr2.slice(8u64, size)
+        c.inbuf.consume(size)
+        handle_amqp_body(mut c, mut b, channel, ftype, body)
+    }
+}
+
+// ---- Event loop -----------------------------------------------------------
+
+fn flush_conn(mut c: Conn) needs { std.sys.Net } {
+    if c.outpos < c.outbuf.len() {
+        let n = fd_send(c.raw, c.outbuf, c.outpos)
+        c.outpos = c.outpos + n
+        if c.outpos >= c.outbuf.len() {
+            c.outbuf.clear()
+            c.outpos = 0u64
+        }
+    }
+}
+
+pub struct Server {
+    b: Broker,
+    conns: Vec<Conn>,
+    next_conn_id: u64,
+}
+
+pub fn Server.new() -> Server {
+    Server.new_with(30_000i64, 30_000i64)
+}
+
+pub fn Server.new_with(lock_ms: i64, session_lock_ms: i64) -> Server {
+    Server { b: new_broker_with(lock_ms, session_lock_ms), conns: Vec.new<Conn>(), next_conn_id: 1u64 }
+}
+
+pub fn accept_all(mut s: Server, mut poller: std.sys.Poller, fd: i32) needs { std.sys.Net, std.sys.Poll } {
+    let listener = std.os.from_raw(fd)
+    while true {
+        let cfd = std.sys.Net.accept_nonblocking(listener) ?? { break }
+        std.sys.Net.set_nonblocking(cfd, true) ?? ()
+        let raw = std.os.into_raw(move cfd)
+        std.sys.Poll.register(mut poller, raw, std.sys.Token { raw: raw.to_u64() + 1u64 }, std.sys.Interest.of(.Readable)) ?? ()
+        let cid = s.next_conn_id
+        s.next_conn_id = s.next_conn_id + 1u64
+        s.conns.push(new_conn(raw, cid))
+    }
+    let _ = std.os.into_raw(move listener)
+}
+
+pub fn on_client(mut s: Server, raw: u64) needs { std.sys.Net, std.sys.Clock } {
+    let i: u64 = 0
+    while i < s.conns.len() {
+        if s.conns[i].raw.to_u64() + 1 == raw && !s.conns[i].closed {
+            let got = fd_recv(s.conns[i].raw, mut s.conns[i].inbuf, 65536u64)
+            if got == 0 {
+                s.conns[i].closed = true
+                s.conns[i].outbuf.clear()
+            } else {
+                touch(mut s.b, std.time.wall_ns() / 1000000i64)
+                process_conn_buffer(mut s.conns[i], mut s.b)
+            }
+            return
+        }
+        i += 1
+    }
+}
+
+pub fn pump(mut s: Server, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let now = std.time.wall_ns() / 1000000i64
+    touch(mut s.b, now)
+    release_due(mut s.b, now)
+    purge_expired(mut s.b, now)
+    expire_sessions(mut s.b, now)
+    // Pump deliveries to every connection, then flush.
+    let ci: u64 = 0u64
+    while ci < s.conns.len() {
+        if !s.conns[ci].closed {
+            pump_conn(mut s.conns[ci], mut s.b)
+            flush_conn(mut s.conns[ci])
+        }
+        ci = ci + 1u64
+    }
+    // Clean up closed connections from the back.
+    let ri: u64 = s.conns.len()
+    while ri > 0u64 {
+        let j = ri - 1u64
+        if s.conns[j].closed && (s.conns[j].outpos >= s.conns[j].outbuf.len() || s.conns[j].outbuf.len() == 0u64) {
+            let raw = s.conns[j].raw
+            release_conn_sessions(mut s.b, s.conns[j].id)
+            // Unsettled deliveries are released back to their entities.
+            for inf in s.conns[j].unsettled {
+                if !inf.released {
+                    requeue(mut s.b, inf.entity, inf.msg.clone(), false)
+                }
+            }
+            s.conns[j].unsettled.clear()
+            std.sys.Poll.deregister(mut poller, raw) ?? ()
+            std.sys.Net.close_quiet(std.os.from_raw(raw))
+            let removed = try { s.conns.swap_remove(j)? } catch { _ => { break } }
+            let _ = removed
+        }
+        ri = ri - 1u64
+    }
+}
+
+fn run_server(listener: std.os.Fd, lock_ms: i64, session_lock_ms: i64) needs { std.sys.Host } {
+    std.sys.Net.set_nonblocking(listener, true) ?? ()
+    let poller = std.sys.Poll.open() ?? { return }
+    let fd = listener.borrow().raw_fd()
+    std.sys.Poll.register(mut poller, fd, std.sys.Token { raw: 0u64 }, std.sys.Interest.of(.Readable)) ?? ()
+    let s = Server.new_with(lock_ms, session_lock_ms)
+    let events = Vec.new<std.sys.PollEvent>()
+    loop {
+        events.clear()
+        let _ = std.sys.Poll.wait(mut poller, mut events, .Some(20_000_000u64)) ?? { break }
+        for ev in events {
+            if ev.token.raw == 0 {
+                accept_all(mut s, mut poller, fd)
+            } else {
+                on_client(mut s, ev.token.raw)
+            }
+        }
+        pump(mut s, mut poller)
+    }
+    std.sys.Poll.close(mut poller) ?? ()
+}

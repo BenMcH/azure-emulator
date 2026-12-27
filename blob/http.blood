@@ -1,0 +1,495 @@
+namespace blob
+
+pub struct Header {
+    name: str,
+    value: str,
+}
+
+pub struct QueryPair {
+    name: str,
+    value: str,
+}
+
+pub struct Request {
+    method: str,
+    path: str,
+    query: Vec<QueryPair>,
+    headers: Vec<Header>,
+    body: Vec<u8>,
+}
+
+pub struct HttpResponse {
+    status: u16,
+    body: Vec<u8>,
+    headers: Vec<Header>,
+}
+
+pub fn hex_nibble(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' {
+        return .Some(c - '0')
+    }
+    if c >= 'a' && c <= 'f' {
+        return .Some(c - 'a' + 10)
+    }
+    if c >= 'A' && c <= 'F' {
+        return .Some(c - 'A' + 10)
+    }
+    .None
+}
+
+pub fn percent_decode(s: str, plus_space: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '%' && i + 2 < s.len() {
+            let hi = hex_nibble(s.byte(i + 1))
+            let lo = hex_nibble(s.byte(i + 2))
+            match (hi, lo) {
+                (.Some(a), .Some(b)) => {
+                    out.push_byte(a * 16 + b)
+                    i += 3
+                    continue
+                },
+                _ => {},
+            }
+        }
+        if plus_space && c == '+' {
+            out.push_byte(' ')
+        } else {
+            out.push_byte(c)
+        }
+        i += 1
+    }
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => std.text.from_utf8_lossy(out.view_of()),
+    }
+}
+
+pub fn parse_query(raw: str) -> Vec<QueryPair> {
+    let out = Vec.new()
+    if raw.len() == 0 {
+        return out
+    }
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= raw.len() {
+        if i == raw.len() || raw.byte(i) == '&' {
+            if i > start {
+                let part = raw[start..i]
+                let eq = try { part.find("=")? } catch { std.NotFound {} => std.u64.MAX }
+                let name_raw: str = if eq == std.u64.MAX { part.clone() } else { part[0..eq].clone() }
+                let value_raw: str = if eq == std.u64.MAX { "" } else { part[eq + 1..part.len()].clone() }
+                let name = percent_decode(name_raw, true)
+                let value = percent_decode(value_raw, true)
+                out.push(QueryPair { name: name, value: value })
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    out
+}
+
+pub fn query_find(req: Request, name: str) -> Option<str> {
+    for i in 0..req.query.len() {
+        if std.text.eq_ignore_ascii_case(req.query[i].name, name) {
+            return .Some(req.query[i].value.clone())
+        }
+    }
+    .None
+}
+
+pub fn query_value(req: Request, name: str, fallback: str) -> str {
+    match query_find(req, name) {
+        .Some(v) => v,
+        .None => fallback.clone(),
+    }
+}
+
+pub fn query_has(req: Request, name: str) -> bool {
+    query_find(req, name).is_some()
+}
+
+pub fn header(req: Request, name: str) -> str {
+    for i in 0..req.headers.len() {
+        if std.text.eq_ignore_ascii_case(req.headers[i].name, name) {
+            return req.headers[i].value.clone()
+        }
+    }
+    ""
+}
+
+pub fn header_exists(req: Request, name: str) -> bool {
+    for i in 0..req.headers.len() {
+        if std.text.eq_ignore_ascii_case(req.headers[i].name, name) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn find_header_end(data: [u8]) -> Option<u64> {
+    if data.len() < 4 {
+        return .None
+    }
+    let i: u64 = 0
+    while i + 3 < data.len() {
+        if data[i] == 13 && data[i + 1] == 10 && data[i + 2] == 13 && data[i + 3] == 10 {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn find_crlf(data: [u8], from: u64) -> Option<u64> {
+    if data.len() < 2 || from + 1 >= data.len() {
+        return .None
+    }
+    let i = from
+    while i + 1 < data.len() {
+        if data[i] == 13 && data[i + 1] == 10 {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn parse_hex_u64(s: str) -> Option<u64> {
+    let t = s.trim()
+    if t.len() == 0 {
+        return .None
+    }
+    let v: u64 = 0
+    let i: u64 = 0
+    while i < t.len() {
+        let c = t.byte(i)
+        if c == ';' {
+            break
+        }
+        match hex_nibble(c) {
+            .Some(d) => v = v * 16 + d.to_u64(),
+            .None => return .None,
+        }
+        i += 1
+    }
+    .Some(v)
+}
+
+pub enum ParseState {
+    NeedMore
+    Continue
+    Bad { detail: str }
+    Ready { request: Request, expect_continue: bool }
+}
+
+pub enum BodyState {
+    Incomplete
+    Invalid { detail: str }
+    Done { body: Vec<u8> }
+}
+
+pub fn parse_chunked_body(data: [u8], body_start: u64) -> BodyState {
+    let out = std.bytes.Bytes.with_capacity(65536)
+    let pos = body_start
+    let total: u64 = 0
+    loop {
+        let line_end = match find_crlf(data, pos) {
+            .Some(value) => value,
+            .None => return .Incomplete,
+        }
+        let line = std.text.from_utf8_lossy(data[pos..line_end]).trim().clone()
+        let chunk_size = match parse_hex_u64(line) {
+            .Some(value) => value,
+            .None => return .Invalid { detail: "The chunked request body is malformed." },
+        }
+        if chunk_size == 0 {
+            return .Done { body: out.into_vec() }
+        }
+        if chunk_size > 268_435_456u64 || total + chunk_size > 268_435_456u64 {
+            return .Invalid { detail: "The request body is too large." }
+        }
+        let data_start = line_end + 2
+        let need = data_start + chunk_size + 2
+        if data.len() < need {
+            return .Incomplete
+        }
+        if data[data_start + chunk_size] != 13 || data[data_start + chunk_size + 1] != 10 {
+            return .Invalid { detail: "The chunked request body is malformed." }
+        }
+        out.push_bytes(data[data_start..data_start + chunk_size])
+        pos = need
+        total = total + chunk_size
+    }
+}
+
+pub fn parse_request(data: [u8]) -> ParseState {
+    let header_end = match find_header_end(data) {
+        .Some(value) => value,
+        .None => {
+            if data.len() > 1_048_576 {
+                return .Bad { detail: "The HTTP request headers are too large." }
+            }
+            return .NeedMore
+        },
+    };
+    let header_bytes = data[0..header_end]
+    let header_text: str = try {
+        std.text.from_utf8_slice(header_bytes)?
+    } catch {
+        std.Malformed { .. } => return .Bad { detail: "The HTTP request headers are not valid UTF-8." },
+    }
+    let lines = header_text.split("\r\n")
+    if lines.len() == 0 {
+        return .Bad { detail: "The HTTP request line is missing." }
+    }
+    let parts = lines[0].split(" ")
+    if parts.len() < 2 {
+        return .Bad { detail: "The HTTP request line is malformed." }
+    }
+    let method = parts[0].clone()
+    let target = parts[1].clone()
+    let headers = Vec.new()
+    let content_length: u64 = 0
+    let chunked = false
+    let expect_continue = false
+    for i in 1..lines.len() {
+        let line = lines[i]
+        if line.len() == 0 {
+            continue
+        }
+        let colon = try { line.find(":")? } catch { std.NotFound {} => std.u64.MAX }
+        if colon == std.u64.MAX {
+            continue
+        }
+        let name = std.text.ascii_lower_str(line[0..colon].trim().clone())
+        let value = line[colon + 1..line.len()].trim().clone()
+        if name == "content-length" {
+            let parsed: u64 = try { std.num.parse_u64(value.trim())? } catch {
+                std.Malformed { .. } => return .Bad { detail: "The Content-Length header is invalid." },
+                std.Overflow {} => return .Bad { detail: "The Content-Length header is too large." },
+            }
+            content_length = parsed
+        }
+        if name == "transfer-encoding" {
+            let lv = std.text.ascii_lower_str(value.clone())
+            if lv.contains("chunked") {
+                chunked = true
+            }
+        }
+        if name == "expect" {
+            let lv = std.text.ascii_lower_str(value.clone())
+            if lv.contains("100-continue") {
+                expect_continue = true
+            }
+        }
+        headers.push(Header { name: name, value: value })
+    }
+    let body_start = header_end + 4
+    let body: Vec<u8> = if chunked {
+        match parse_chunked_body(data, body_start) {
+            .Done { body: value } => value,
+            .Incomplete => {
+                if expect_continue {
+                    return .Continue
+                }
+                return .NeedMore
+            },
+            .Invalid { detail: detail } => return .Bad { detail: detail },
+        }
+    } else {
+        if content_length > 268_435_456u64 {
+            return .Bad { detail: "The request body is too large." }
+        }
+        let need = body_start + content_length
+        if data.len() < need {
+            if expect_continue {
+                return .Continue
+            }
+            return .NeedMore
+        }
+        data[body_start..need].to_vec()
+    }
+    let qpos = try { target.find("?")? } catch { std.NotFound {} => std.u64.MAX }
+    let raw_path: str = if qpos == std.u64.MAX { target.clone() } else { target[0..qpos].clone() }
+    let raw_query: str = if qpos == std.u64.MAX { "" } else { target[qpos + 1..target.len()].clone() }
+    let query = parse_query(raw_query)
+    .Ready {
+        request: Request { method: method, path: raw_path, query: query, headers: headers, body: body },
+        expect_continue: expect_continue,
+    }
+}
+
+pub fn response(status: u16) -> HttpResponse {
+    let hs: Vec<Header> = Vec.new()
+    HttpResponse { status: status, body: Vec.new(), headers: hs }
+}
+
+pub fn add_header(mut r: HttpResponse, name: str, value: str) {
+    r.headers.push(Header { name: name.clone(), value: value.clone() })
+}
+
+pub fn has_response_header(r: HttpResponse, name: str) -> bool {
+    for i in 0..r.headers.len() {
+        if std.text.eq_ignore_ascii_case(r.headers[i].name, name) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn set_header(mut r: HttpResponse, name: str, value: str) {
+    for i in 0..r.headers.len() {
+        if std.text.eq_ignore_ascii_case(r.headers[i].name, name) {
+            r.headers[i].value = value.clone()
+            return
+        }
+    }
+    r.headers.push(Header { name: name.clone(), value: value.clone() })
+}
+
+pub fn bytes_response(status: u16, content_type: str, move body: Vec<u8>) -> HttpResponse {
+    let r = response(status)
+    if content_type.len() > 0 {
+        add_header(mut r, "Content-Type", content_type)
+    }
+    set_header(mut r, "Content-Length", std.text.show(body.len()).clone())
+    HttpResponse { status: r.status, body: body, headers: r.headers }
+}
+
+pub fn xml_response(status: u16, xml: str) -> HttpResponse {
+    bytes_response(status, "application/xml; charset=utf-8", std.bytes.of_str(xml))
+}
+
+pub fn json_response(status: u16, json: str) -> HttpResponse {
+    bytes_response(status, "application/json; charset=utf-8", std.bytes.of_str(json))
+}
+
+pub fn reason_phrase(status: u16) -> str {
+    if status == 200 { return "OK" }
+    if status == 201 { return "Created" }
+    if status == 202 { return "Accepted" }
+    if status == 204 { return "No Content" }
+    if status == 206 { return "Partial Content" }
+    if status == 304 { return "Not Modified" }
+    if status == 400 { return "Bad Request" }
+    if status == 404 { return "Not Found" }
+    if status == 405 { return "Method Not Allowed" }
+    if status == 409 { return "Conflict" }
+    if status == 412 { return "Precondition Failed" }
+    if status == 416 { return "Range Not Satisfiable" }
+    if status == 500 { return "Internal Server Error" }
+    "OK"
+}
+
+pub fn xml_escape(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 16)
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '&' {
+            out.push_str("&amp;")
+        } else if c == '<' {
+            out.push_str("&lt;")
+        } else if c == '>' {
+            out.push_str("&gt;")
+        } else if c == '"' {
+            out.push_str("&quot;")
+        } else if c == '\'' {
+            out.push_str("&apos;")
+        } else {
+            out.push_byte(c)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn xml_unescape(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == '&' {
+            let rest = s[i..s.len()]
+            if rest.starts_with("&amp;") {
+                out.push_byte('&')
+                i += 5
+                continue
+            }
+            if rest.starts_with("&lt;") {
+                out.push_byte('<')
+                i += 4
+                continue
+            }
+            if rest.starts_with("&gt;") {
+                out.push_byte('>')
+                i += 4
+                continue
+            }
+            if rest.starts_with("&quot;") {
+                out.push_byte('"')
+                i += 6
+                continue
+            }
+            if rest.starts_with("&apos;") {
+                out.push_byte('\'')
+                i += 6
+                continue
+            }
+        }
+        out.push_byte(s.byte(i))
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn render_error(err: ApiError) -> HttpResponse {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("<?xml version=\"1.0\" encoding=\"utf-8\"?><Error><Code>")
+    out.push_str(xml_escape(err.code))
+    out.push_str("</Code><Message>")
+    out.push_str(xml_escape(err.message))
+    out.push_str("</Message></Error>")
+    let r = bytes_response(err.status, "application/xml", out.into_vec())
+    add_header(mut r, "x-ms-error-code", err.code.clone())
+    r
+}
+
+pub fn render_http_response(resp: HttpResponse, head: bool) -> std.bytes.Bytes needs { std.sys.Clock } {
+    let out = std.bytes.Bytes.with_capacity(512 + resp.body.len())
+    out.push_str("HTTP/1.1 ")
+    out.push_str(std.text.show(resp.status.to_u64()))
+    out.push_str(" ")
+    out.push_str(reason_phrase(resp.status))
+    out.push_str("\r\n")
+    for i in 0..resp.headers.len() {
+        out.push_str(resp.headers[i].name)
+        out.push_str(": ")
+        out.push_str(resp.headers[i].value)
+        out.push_str("\r\n")
+    }
+    if !has_response_header(resp, "Content-Length") {
+        out.push_str("Content-Length: ")
+        out.push_str(std.text.show(resp.body.len()))
+        out.push_str("\r\n")
+    }
+    if !has_response_header(resp, "x-ms-request-id") {
+        out.push_str("x-ms-request-id: local-blob\r\n")
+    }
+    if !has_response_header(resp, "x-ms-version") {
+        out.push_str("x-ms-version: 2025-11-05\r\n")
+    }
+    if !has_response_header(resp, "Date") {
+        out.push_str("Date: ")
+        out.push_str(format_http_date(std.time.wall_ns()))
+        out.push_str("\r\n")
+    }
+    out.push_str("Connection: close\r\n\r\n")
+    if !head && resp.body.len() > 0 {
+        out.push_bytes(resp.body)
+    }
+    out
+}
+

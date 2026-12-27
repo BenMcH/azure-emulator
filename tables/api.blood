@@ -1,0 +1,695 @@
+namespace tables
+
+pub struct QueryPair {
+    name: str,
+    value: str,
+}
+
+pub struct ParsedEntity {
+    partition_key: str,
+    row_key: str,
+    has_pk: bool,
+    has_rk: bool,
+    props: Vec<Prop>,
+}
+
+pub fn hex_value(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' {
+        return .Some(c - '0')
+    }
+    if c >= 'a' && c <= 'f' {
+        return .Some(c - 'a' + 10)
+    }
+    if c >= 'A' && c <= 'F' {
+        return .Some(c - 'A' + 10)
+    }
+    .None
+}
+
+pub fn percent_decode(s: str, plus_space: bool) -> str fails { std.Malformed } {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '%' && i + 2 < s.len() {
+            let hi = hex_value(s.byte(i + 1))
+            let lo = hex_value(s.byte(i + 2))
+            match (hi, lo) {
+                (.Some(a), .Some(b)) => {
+                    out.push_byte(a * 16 + b)
+                    i += 3
+                    continue
+                },
+                _ => {},
+            }
+        }
+        if plus_space && c == '+' {
+            out.push_byte(' ')
+        } else {
+            out.push_byte(c)
+        }
+        i += 1
+    }
+    out.to_str()?
+}
+
+pub fn decode_path(s: str) -> str fails { ApiError } {
+    try { percent_decode(s, false)? } catch {
+        std.Malformed { .. } => fail bad_request("InvalidInput", "The request path is not valid UTF-8."),
+    }
+}
+
+pub fn percent_encode_component(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 8)
+    let hex = "0123456789ABCDEF"
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        let safe = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~'
+        if safe {
+            out.push_byte(c)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex.byte((c / 16).to_u64()))
+            out.push_byte(hex.byte((c % 16).to_u64()))
+        }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+pub fn parse_query(raw: str) -> Vec<QueryPair> fails { ApiError } {
+    let out = Vec.new()
+    if raw.len() == 0 {
+        return out
+    }
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= raw.len() {
+        if i == raw.len() || raw.byte(i) == '&' {
+            let pair = raw[start..i]
+            if pair.len() > 0 {
+                let eq = try { pair.find("=")? } catch { std.NotFound {} => std.u64.MAX }
+                let raw_name = if eq == std.u64.MAX { pair } else { pair[0..eq] }
+                let raw_value = if eq == std.u64.MAX { "" } else { pair[eq + 1..pair.len()] }
+                let name: str = try { percent_decode(raw_name, true)? } catch {
+                    std.Malformed { .. } => fail bad_request("InvalidInput", "The query string is not valid UTF-8."),
+                }
+                let value: str = try { percent_decode(raw_value, true)? } catch {
+                    std.Malformed { .. } => fail bad_request("InvalidInput", "The query string is not valid UTF-8."),
+                }
+                out.push(QueryPair { name: name, value: value })
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    out
+}
+
+pub fn query_find(pairs: Vec<QueryPair>, name: str) -> Option<str> {
+    let i: u64 = 0
+    while i < pairs.len() {
+        if pairs[i].name == name {
+            return .Some(pairs[i].value.clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn query_all(pairs: Vec<QueryPair>, name: str) -> Vec<str> {
+    let out = Vec.new()
+    let i: u64 = 0
+    while i < pairs.len() {
+        if pairs[i].name == name {
+            out.push(pairs[i].value.clone())
+        }
+        i += 1
+    }
+    out
+}
+
+pub fn parse_select(pairs: Vec<QueryPair>) -> Vec<str> {
+    let out = Vec.new()
+    let opt = query_find(pairs, "$$select")
+    match opt {
+        .None => {},
+        .Some(value) => {
+            for part in value.split(",") {
+                let t = part.trim()
+                if t.len() > 0 {
+                    out.push(t.clone())
+                }
+            }
+        },
+    }
+    out
+}
+
+pub fn push_json_quote(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    let hex = "0123456789abcdef"
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '"' {
+            out.push_str("\\\"")
+        } else if c == '\\' {
+            out.push_str("\\\\")
+        } else if c == '\n' {
+            out.push_str("\\n")
+        } else if c == '\r' {
+            out.push_str("\\r")
+        } else if c == '\t' {
+            out.push_str("\\t")
+        } else if c == 8 {
+            out.push_str("\\b")
+        } else if c == 12 {
+            out.push_str("\\f")
+        } else if c < 32 {
+            out.push_str("\\u00")
+            out.push_byte(hex.byte((c / 16).to_u64()))
+            out.push_byte(hex.byte((c % 16).to_u64()))
+        } else {
+            out.push_byte(c)
+        }
+        i += 1
+    }
+    out.push_byte('"')
+}
+
+pub fn json_quote(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 2)
+    push_json_quote(mut out, s)
+    out.to_str() ?? "\"\""
+}
+
+fn node_kind(n: std.json.DocNode) -> std.json.Kind {
+    n.kind()
+}
+
+fn node_raw_str(n: std.json.DocNode) -> str fails { ApiError } {
+    let raw: str = try { std.text.from_utf8_slice(n.raw_bytes())? } catch { _ => fail err_bad_json() }
+    raw
+}
+
+
+fn is_hex_char(c: u8) -> bool {
+    (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+fn valid_guid_text(s: str) -> bool {
+    if s.len() != 36 {
+        return false
+    }
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if c != '-' {
+                return false
+            }
+        } else if !is_hex_char(c) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+fn valid_datetime_text(s: str) -> bool {
+    let t = s.trim()
+    if t.len() < 19 {
+        return false
+    }
+    let i: u64 = 0
+    while i < 19 {
+        let c = t.byte(i)
+        if i == 4 || i == 7 {
+            if c != '-' {
+                return false
+            }
+        } else if i == 10 {
+            if c != 'T' && c != 't' {
+                return false
+            }
+        } else if i == 13 || i == 16 {
+            if c != ':' {
+                return false
+            }
+        } else if !is_digit(c) {
+            return false
+        }
+        i += 1
+    }
+    if t.len() > 19 {
+        let rest = t.byte(19)
+        if rest != '.' && rest != 'Z' && rest != 'z' && rest != '+' && rest != '-' {
+            return false
+        }
+    }
+    true
+}
+
+fn normalize_edm(raw: str) -> Option<str> {
+    let low = ascii_lower(raw.trim())
+    if low == "edm.string" { .Some("Edm.String") }
+    else if low == "edm.boolean" { .Some("Edm.Boolean") }
+    else if low == "edm.int32" { .Some("Edm.Int32") }
+    else if low == "edm.int64" { .Some("Edm.Int64") }
+    else if low == "edm.double" { .Some("Edm.Double") }
+    else if low == "edm.datetime" { .Some("Edm.DateTime") }
+    else if low == "edm.guid" { .Some("Edm.Guid") }
+    else if low == "edm.binary" { .Some("Edm.Binary") }
+    else { .None }
+}
+
+fn infer_edm(kind: std.json.Kind, node: std.json.DocNode) -> str fails { ApiError } {
+    match kind {
+        .Str => "Edm.String",
+        .Bool => "Edm.Boolean",
+        .Number => {
+            let raw = node_raw_str(node)?
+            let has_frac = false
+            let i: u64 = 0
+            while i < raw.len() {
+                let c = raw.byte(i)
+                if c == '.' || c == 'e' || c == 'E' {
+                    has_frac = true
+                }
+                i += 1
+            }
+            if has_frac { "Edm.Double" } else { "Edm.Int32" }
+        },
+        _ => fail err_invalid_value_type("Entity properties must be scalar primitive values."),
+    }
+}
+
+fn make_prop(name: str, node: std.json.DocNode, kind: std.json.Kind, ann: Option<str>) -> Prop fails { ApiError } {
+    if name.len() > 255 {
+        fail err_property_name_too_long(name)
+    }
+    if name.len() == 0 {
+        fail bad_request("PropertyNameInvalid", "The property name is invalid.")
+    }
+    let edm: str = match ann {
+        .Some(a) => match normalize_edm(a) {
+            .Some(v) => v,
+            .None => fail err_invalid_value_type("The property '${name}' has an unsupported type '${a}'."),
+        },
+        .None => infer_edm(kind, node)?,
+    }
+    if edm == "Edm.String" || edm == "Edm.DateTime" || edm == "Edm.Guid" || edm == "Edm.Binary" {
+        if !(kind is .Str) {
+            fail err_invalid_value_type("The property '${name}' must be a string for type ${edm}.")
+        }
+        let text: str = match node.as_str() {
+            .Some(v) => v,
+            .None => fail err_invalid_value_type("The property '${name}' is not a valid string."),
+        }
+        if text.len() > 65536 {
+            fail err_property_value_too_large(name)
+        }
+        if edm == "Edm.Binary" {
+            let _ = try { std.enc.base64_decode_vec_with(text, .Standard, .Lenient)? } catch {
+                _ => fail err_invalid_value_type("The property '${name}' is not valid base64."),
+            }
+        }
+        if edm == "Edm.Guid" && !valid_guid_text(text) {
+            fail err_invalid_value_type("The property '${name}' is not a valid GUID.")
+        }
+        if edm == "Edm.DateTime" && !valid_datetime_text(text) {
+            fail err_invalid_value_type("The property '${name}' is not a valid DateTime.")
+        }
+        let raw = json_quote(text)
+        return Prop { name: name.clone(), edm_type: edm.clone(), raw: raw, text: text }
+    }
+    if edm == "Edm.Boolean" {
+        if !(kind is .Bool) {
+            fail err_invalid_value_type("The property '${name}' must be a boolean for type Edm.Boolean.")
+        }
+        let b: bool = match node.as_bool() {
+            .Some(v) => v,
+            .None => fail err_invalid_value_type("The property '${name}' is not a valid boolean."),
+        }
+        let text = if b { "true" } else { "false" }
+        return Prop { name: name.clone(), edm_type: edm.clone(), raw: text.clone(), text: text }
+    }
+    if edm == "Edm.Int32" || edm == "Edm.Int64" {
+        let text: str = if kind is .Str {
+            match node.as_str() {
+                .Some(v) => v.trim().clone(),
+                .None => fail err_invalid_value_type("The property '${name}' is not a valid integer."),
+            }
+        } else if kind is .Number {
+            node_raw_str(node)?.trim().clone()
+        } else {
+            fail err_invalid_value_type("The property '${name}' must be a number for type ${edm}.")
+        }
+        let n: i64 = try { std.num.parse_i64(text)? } catch {
+            _ => fail err_invalid_value_type("The property '${name}' is not a valid integer."),
+        }
+        if edm == "Edm.Int32" && (n < -2147483648i64 || n > 2147483647i64) {
+            fail err_invalid_value_type("The property '${name}' is outside the range of Edm.Int32.")
+        }
+        let canon = std.text.show(n)
+        if edm == "Edm.Int64" {
+            let raw = json_quote(canon)
+            return Prop { name: name.clone(), edm_type: edm.clone(), raw: raw, text: canon }
+        }
+        return Prop { name: name.clone(), edm_type: edm.clone(), raw: canon.clone(), text: canon }
+    }
+    if edm == "Edm.Double" {
+        let text: str = if kind is .Str {
+            match node.as_str() {
+                .Some(v) => v.trim().clone(),
+                .None => fail err_invalid_value_type("The property '${name}' is not a valid double."),
+            }
+        } else if kind is .Number {
+            node_raw_str(node)?.trim().clone()
+        } else {
+            fail err_invalid_value_type("The property '${name}' must be a number for type Edm.Double.")
+        }
+        let special = text == "NaN" || text == "Infinity" || text == "-Infinity"
+        if !special {
+            let _ = try { std.num.parse_f64(text)? } catch {
+                _ => fail err_invalid_value_type("The property '${name}' is not a valid double."),
+            }
+        }
+        let raw = if special { json_quote(text) } else { text.clone() }
+        return Prop { name: name.clone(), edm_type: edm.clone(), raw: raw, text: text }
+    }
+    fail err_invalid_value_type("The property '${name}' has an unsupported type.")
+}
+
+pub fn parse_entity_props(body: str) -> ParsedEntity fails { ApiError } {
+    if body.len() > 1048576 {
+        fail err_entity_too_large()
+    }
+    let doc: std.json.Doc = try { std.json.Doc.parse(body)? } catch {
+        _ => fail err_bad_json(),
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        fail bad_request("JsonFormatNotSupported", "The request body must be a JSON object.")
+    }
+    let annots = Map.new()
+    let it = root.fields()
+    while it.next(root) is .Some(f) {
+        let key = f.key_str()
+        if key.ends_with("@odata.type") {
+            let kind = node_kind(f.value)
+            if !(kind is .Str) {
+                fail err_invalid_value_type("The '@odata.type' annotation must be a string.")
+            }
+            if key.len() < 12 {
+                fail bad_request("PropertyNameInvalid", "The property name is invalid.")
+            }
+            let base = key[0..key.len() - 11].clone()
+            let tv: str = match f.value.as_str() {
+                .Some(v) => v,
+                .None => fail err_invalid_value_type("The '@odata.type' annotation must be a string."),
+            }
+            annots.insert(base, tv)
+        }
+    }
+    let props: Vec<Prop> = Vec.new()
+    let partition_key = ""
+    let row_key = ""
+    let has_pk = false
+    let has_rk = false
+    let it2 = root.fields()
+    while it2.next(root) is .Some(f) {
+        let key = f.key_str()
+        if key.ends_with("@odata.type") || key.starts_with("odata.") || key == "Timestamp" {
+            continue
+        }
+        let kind = node_kind(f.value)
+        if key == "PartitionKey" {
+            if !(kind is .Str) {
+                fail err_invalid_value_type("PartitionKey must be a string.")
+            }
+            match f.value.as_str() {
+                .Some(v) => { partition_key = v },
+                .None => fail err_invalid_value_type("PartitionKey must be a string."),
+            }
+            has_pk = true
+        } else if key == "RowKey" {
+            if !(kind is .Str) {
+                fail err_invalid_value_type("RowKey must be a string.")
+            }
+            match f.value.as_str() {
+                .Some(v) => { row_key = v },
+                .None => fail err_invalid_value_type("RowKey must be a string."),
+            }
+            has_rk = true
+        } else {
+            for p in props {
+                if p.name == key {
+                    fail err_duplicate_property()
+                }
+            }
+            let ann_opt: Option<str> = annots.get_cloned_str(key)
+            let prop = make_prop(key, f.value, kind, ann_opt)?
+            props.push(prop)
+        }
+    }
+    if props.len() > 252 {
+        fail err_too_many_properties()
+    }
+    ParsedEntity {
+        partition_key: partition_key,
+        row_key: row_key,
+        has_pk: has_pk,
+        has_rk: has_rk,
+        props: props,
+    }
+}
+
+pub fn name_selected(select: Vec<str>, has_select: bool, name: str) -> bool {
+    if !has_select {
+        return true
+    }
+    for s in select {
+        if s == name {
+            return true
+        }
+    }
+    false
+}
+
+fn needs_annotation(edm: str) -> bool {
+    edm == "Edm.Binary" || edm == "Edm.DateTime" || edm == "Edm.Guid" || edm == "Edm.Int64" || edm == "Edm.Double"
+}
+
+pub fn push_entity_json(mut out: std.bytes.Bytes, e: Entity, select: Vec<str>, has_select: bool) {
+    out.push_byte('{')
+    out.push_str("\"odata.etag\":")
+    out.push_str(json_quote(e.etag))
+    if name_selected(select, has_select, "PartitionKey") {
+        out.push_byte(',')
+        out.push_str("\"PartitionKey\":")
+        out.push_str(json_quote(e.partition_key))
+    }
+    if name_selected(select, has_select, "RowKey") {
+        out.push_byte(',')
+        out.push_str("\"RowKey\":")
+        out.push_str(json_quote(e.row_key))
+    }
+    if name_selected(select, has_select, "Timestamp") {
+        out.push_byte(',')
+        out.push_str("\"Timestamp\":")
+        out.push_str(json_quote(e.timestamp))
+    }
+    for p in e.props {
+        if name_selected(select, has_select, p.name) {
+            out.push_byte(',')
+            out.push_str(json_quote(p.name))
+            out.push_byte(':')
+            out.push_str(p.raw)
+            if needs_annotation(p.edm_type) {
+                out.push_byte(',')
+                out.push_str(json_quote("${p.name}@odata.type"))
+                out.push_byte(':')
+                out.push_str(json_quote(p.edm_type))
+            }
+        }
+    }
+    out.push_byte('}')
+}
+
+pub fn render_entity(e: Entity, select: Vec<str>, has_select: bool) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(256)
+    push_entity_json(mut out, e, select, has_select)
+    out
+}
+
+pub fn render_entity_set(items: Vec<Entity>, select: Vec<str>, has_select: bool) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"value\":[")
+    let i: u64 = 0
+    while i < items.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        push_entity_json(mut out, items[i], select, has_select)
+        i += 1
+    }
+    out.push_str("]}")
+    out
+}
+
+pub fn render_table_query(names: Vec<str>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(128)
+    out.push_str("{\"value\":[")
+    let i: u64 = 0
+    while i < names.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        out.push_str("{\"TableName\":")
+        out.push_str(json_quote(names[i]))
+        out.push_byte('}')
+        i += 1
+    }
+    out.push_str("]}")
+    out
+}
+
+pub fn render_table_created(name: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(128)
+    out.push_str("{\"TableName\":")
+    out.push_str(json_quote(name))
+    out.push_str(",\"odata.type\":\"#Tables\"}")
+    out
+}
+
+pub fn render_error(err: ApiError) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(192)
+    out.push_str("{\"odata.error\":{\"code\":")
+    out.push_str(json_quote(err.code))
+    out.push_str(",\"message\":{\"lang\":\"en-US\",\"value\":")
+    out.push_str(json_quote(err.message))
+    out.push_str("}}}")
+    out
+}
+
+pub fn parse_entity_keys(expr: str) -> (str, str) fails { ApiError } {
+    let pk = ""
+    let rk = ""
+    let has_pk = false
+    let has_rk = false
+    let pos: u64 = 0
+    let done = false
+    while !done {
+        while pos < expr.len() && (expr.byte(pos) == ' ' || expr.byte(pos) == '\t') {
+            pos += 1
+        }
+        if pos >= expr.len() {
+            done = true
+            continue
+        }
+        let name_start = pos
+        while pos < expr.len() && expr.byte(pos) != '=' && expr.byte(pos) != ' ' && expr.byte(pos) != ',' {
+            pos += 1
+        }
+        let name = expr[name_start..pos].clone()
+        while pos < expr.len() && expr.byte(pos) == ' ' {
+            pos += 1
+        }
+        if pos >= expr.len() || expr.byte(pos) != '=' {
+            fail bad_request("InvalidInput", "The entity key expression is invalid.")
+        }
+        pos += 1
+        while pos < expr.len() && expr.byte(pos) == ' ' {
+            pos += 1
+        }
+        if pos >= expr.len() || expr.byte(pos) != '\'' {
+            fail bad_request("InvalidInput", "The entity key expression is invalid.")
+        }
+        pos += 1
+        let val = std.bytes.Bytes.with_capacity(16)
+        let closed = false
+        while pos < expr.len() {
+            let c = expr.byte(pos)
+            if c == '\'' {
+                if pos + 1 < expr.len() && expr.byte(pos + 1) == '\'' {
+                    val.push_byte('\'')
+                    pos += 2
+                } else {
+                    pos += 1
+                    closed = true
+                    break
+                }
+            } else {
+                val.push_byte(c)
+                pos += 1
+            }
+        }
+        if !closed {
+            fail bad_request("InvalidInput", "The entity key expression is invalid.")
+        }
+        let value = val.to_str() ?? ""
+        if name == "PartitionKey" {
+            pk = value
+            has_pk = true
+        } else if name == "RowKey" {
+            rk = value
+            has_rk = true
+        } else {
+            fail bad_request("InvalidInput", "The entity key expression contains an unknown key.")
+        }
+        while pos < expr.len() && (expr.byte(pos) == ' ' || expr.byte(pos) == '\t') {
+            pos += 1
+        }
+        if pos < expr.len() {
+            if expr.byte(pos) != ',' {
+                fail bad_request("InvalidInput", "The entity key expression is invalid.")
+            }
+            pos += 1
+        }
+    }
+    if !has_pk || !has_rk {
+        fail bad_request("InvalidInput", "The entity key expression must include PartitionKey and RowKey.")
+    }
+    (pk, rk)
+}
+
+pub fn valid_table_name(name: str) -> bool {
+    if name.len() < 3 || name.len() > 63 {
+        return false
+    }
+    let first = name.byte(0)
+    if !((first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z')) {
+        return false
+    }
+    let i: u64 = 1
+    while i < name.len() {
+        let c = name.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+        if !ok {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+pub fn validate_table_name(name: str) fails { ApiError } {
+    if name.len() < 3 || name.len() > 63 {
+        fail bad_request("OutOfRangeInput", "The specified resource name length is not within the permissible limits.")
+    }
+    if !valid_table_name(name) {
+        fail bad_request("InvalidResourceName", "The specified resource name contains invalid characters.")
+    }
+}
+
+pub fn validate_entity_key(name: str, value: str) fails { ApiError } {
+    if value.len() == 0 {
+        fail bad_request("PropertiesNeedValue", "The values are not specified for all properties in the entity.")
+    }
+    if value.len() > 1024 {
+        fail bad_request("OutOfRangeInput", "The ${name} value is longer than the maximum allowed length.")
+    }
+}

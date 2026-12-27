@@ -1,0 +1,399 @@
+namespace blob
+
+pub struct ApiError {
+    status: u16,
+    code: str,
+    message: str,
+}
+
+pub struct Meta {
+    name: str,
+    value: str,
+}
+
+pub struct BlockPart {
+    id: str,
+    data: Vec<u8>,
+}
+
+pub struct StagedBlock {
+    id: str,
+    data: Vec<u8>,
+}
+
+pub struct BlobRec {
+    name: str,
+    is_dir: bool,
+    has_commit: bool,
+    blob_type: str,
+    data: Vec<u8>,
+    visible_len: u64,
+    metadata: Vec<Meta>,
+    tags: Vec<Meta>,
+    content_type: str,
+    content_encoding: str,
+    content_language: str,
+    content_disposition: str,
+    cache_control: str,
+    content_md5: str,
+    etag: str,
+    last_modified_ns: i64,
+    created_ns: i64,
+    committed_parts: Vec<BlockPart>,
+    staged: Vec<StagedBlock>,
+    acl: str,
+    permissions: str,
+    owner: str,
+    group: str,
+}
+
+pub struct ContainerRec {
+    name: str,
+    metadata: Vec<Meta>,
+    public_access: str,
+    etag: str,
+    last_modified_ns: i64,
+    created_ns: i64,
+    acl: str,
+    blobs: Vec<BlobRec>,
+}
+
+pub struct AccountRec {
+    name: str,
+    containers: Vec<ContainerRec>,
+}
+
+pub struct Store {
+    accounts: Vec<AccountRec>,
+    seq: u64,
+}
+
+pub fn api_error(status: u16, code: str, message: str) -> ApiError {
+    ApiError { status: status, code: code.clone(), message: message.clone() }
+}
+
+pub fn err_bad_request(message: str) -> ApiError {
+    api_error(400, "InvalidInput", message)
+}
+
+pub fn err_container_not_found() -> ApiError {
+    api_error(404, "ContainerNotFound", "The specified container does not exist.")
+}
+
+pub fn err_container_exists() -> ApiError {
+    api_error(409, "ContainerAlreadyExists", "The specified container already exists.")
+}
+
+pub fn err_blob_not_found() -> ApiError {
+    api_error(404, "BlobNotFound", "The specified blob does not exist.")
+}
+
+pub fn err_path_not_found() -> ApiError {
+    api_error(404, "PathNotFound", "The specified path does not exist.")
+}
+
+pub fn err_blob_exists() -> ApiError {
+    api_error(409, "BlobAlreadyExists", "The specified blob already exists.")
+}
+
+pub fn err_path_exists() -> ApiError {
+    api_error(409, "PathAlreadyExists", "The specified path already exists.")
+}
+
+pub fn err_condition() -> ApiError {
+    api_error(412, "ConditionNotMet", "The condition specified using HTTP conditional header(s) is not met.")
+}
+
+pub fn err_invalid_block_list() -> ApiError {
+    api_error(400, "InvalidBlockList", "The block list is invalid.")
+}
+
+pub fn err_invalid_range() -> ApiError {
+    api_error(416, "InvalidRange", "The range specified is invalid for the current size of the resource.")
+}
+
+pub fn err_method() -> ApiError {
+    api_error(405, "UnsupportedHttpVerb", "The HTTP method is not supported for this resource.")
+}
+
+pub fn Store.new() -> Store {
+    Store { accounts: Vec.new(), seq: 0 }
+}
+
+pub fn Store.next_etag(mut s: Store) -> str {
+    s.seq += 1
+    let text = "0x"
+    std.text.push_hex_u64(mut text, s.seq, 16)
+    text
+}
+
+pub fn copy_meta_one(m: Meta) -> Meta {
+    Meta { name: m.name.clone(), value: m.value.clone() }
+}
+
+pub fn copy_meta(ms: Vec<Meta>) -> Vec<Meta> {
+    let out = Vec.with_capacity(ms.len())
+    for m in ms {
+        out.push(copy_meta_one(m))
+    }
+    out
+}
+
+pub fn copy_parts(ps: Vec<BlockPart>) -> Vec<BlockPart> {
+    let out = Vec.with_capacity(ps.len())
+    for p in ps {
+        let d = p.data.clone()
+        out.push(BlockPart { id: p.id.clone(), data: d })
+    }
+    out
+}
+
+pub fn copy_staged(ss: Vec<StagedBlock>) -> Vec<StagedBlock> {
+    let out = Vec.with_capacity(ss.len())
+    for s in ss {
+        let d = s.data.clone()
+        out.push(StagedBlock { id: s.id.clone(), data: d })
+    }
+    out
+}
+
+pub fn copy_blob(b: BlobRec) -> BlobRec {
+    BlobRec {
+        name: b.name.clone(),
+        is_dir: b.is_dir,
+        has_commit: b.has_commit,
+        blob_type: b.blob_type.clone(),
+        data: b.data.clone(),
+        visible_len: b.visible_len,
+        metadata: copy_meta(b.metadata),
+        tags: copy_meta(b.tags),
+        content_type: b.content_type.clone(),
+        content_encoding: b.content_encoding.clone(),
+        content_language: b.content_language.clone(),
+        content_disposition: b.content_disposition.clone(),
+        cache_control: b.cache_control.clone(),
+        content_md5: b.content_md5.clone(),
+        etag: b.etag.clone(),
+        last_modified_ns: b.last_modified_ns,
+        created_ns: b.created_ns,
+        committed_parts: copy_parts(b.committed_parts),
+        staged: copy_staged(b.staged),
+        acl: b.acl.clone(),
+        permissions: b.permissions.clone(),
+        owner: b.owner.clone(),
+        group: b.group.clone(),
+    }
+}
+
+pub fn copy_container(c: ContainerRec) -> ContainerRec {
+    let blobs = Vec.with_capacity(c.blobs.len())
+    for b in c.blobs {
+        blobs.push(copy_blob(b))
+    }
+    ContainerRec {
+        name: c.name.clone(),
+        metadata: copy_meta(c.metadata),
+        public_access: c.public_access.clone(),
+        etag: c.etag.clone(),
+        last_modified_ns: c.last_modified_ns,
+        created_ns: c.created_ns,
+        acl: c.acl.clone(),
+        blobs: blobs,
+    }
+}
+
+pub fn copy_account(a: AccountRec) -> AccountRec {
+    let cs = Vec.with_capacity(a.containers.len())
+    for c in a.containers {
+        cs.push(copy_container(c))
+    }
+    AccountRec { name: a.name.clone(), containers: cs }
+}
+
+pub fn new_blob(name: str, now_ns: i64) -> BlobRec {
+    let data: Vec<u8> = Vec.new()
+    let metadata: Vec<Meta> = Vec.new()
+    let tags: Vec<Meta> = Vec.new()
+    let parts: Vec<BlockPart> = Vec.new()
+    let staged: Vec<StagedBlock> = Vec.new()
+    BlobRec {
+        name: name.clone(),
+        is_dir: false,
+        has_commit: false,
+        blob_type: "BlockBlob".clone(),
+        data: data,
+        visible_len: 0,
+        metadata: metadata,
+        tags: tags,
+        content_type: "application/octet-stream".clone(),
+        content_encoding: "".clone(),
+        content_language: "".clone(),
+        content_disposition: "".clone(),
+        cache_control: "".clone(),
+        content_md5: "".clone(),
+        etag: "".clone(),
+        last_modified_ns: now_ns,
+        created_ns: now_ns,
+        committed_parts: parts,
+        staged: staged,
+        acl: "".clone(),
+        permissions: "".clone(),
+        owner: "".clone(),
+        group: "".clone(),
+    }
+}
+
+pub fn new_container(name: str, now_ns: i64, etag: str) -> ContainerRec {
+    let metadata: Vec<Meta> = Vec.new()
+    let blobs: Vec<BlobRec> = Vec.new()
+    ContainerRec {
+        name: name.clone(),
+        metadata: metadata,
+        public_access: "".clone(),
+        etag: etag.clone(),
+        last_modified_ns: now_ns,
+        created_ns: now_ns,
+        acl: "".clone(),
+        blobs: blobs,
+    }
+}
+
+pub fn Store.account_index(s: Store, name: str) -> Option<u64> {
+    for i in 0..s.accounts.len() {
+        if s.accounts[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn Store.ensure_account(mut s: Store, name: str) -> u64 {
+    match s.account_index(name) {
+        .Some(i) => i,
+        .None => {
+            let cs: Vec<ContainerRec> = Vec.new()
+            s.accounts.push(AccountRec { name: name.clone(), containers: cs })
+            s.accounts.len() - 1
+        },
+    }
+}
+
+pub fn AccountRec.container_index(a: AccountRec, name: str) -> Option<u64> {
+    for i in 0..a.containers.len() {
+        if a.containers[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn ContainerRec.blob_index(c: ContainerRec, name: str) -> Option<u64> {
+    for i in 0..c.blobs.len() {
+        if c.blobs[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn meta_find(ms: Vec<Meta>, name: str) -> Option<str> {
+    for i in 0..ms.len() {
+        if std.text.eq_ignore_ascii_case(ms[i].name, name) {
+            return .Some(ms[i].value.clone())
+        }
+    }
+    .None
+}
+
+pub fn meta_set(mut ms: Vec<Meta>, name: str, value: str) {
+    for i in 0..ms.len() {
+        if std.text.eq_ignore_ascii_case(ms[i].name, name) {
+            ms[i].value = value.clone()
+            return
+        }
+    }
+    ms.push(Meta { name: name.clone(), value: value.clone() })
+}
+
+pub fn meta_remove(mut ms: Vec<Meta>, name: str) -> bool {
+    for i in 0..ms.len() {
+        if std.text.eq_ignore_ascii_case(ms[i].name, name) {
+            let _ = ms.remove(i) ?? Meta { name: "".clone(), value: "".clone() }
+            return true
+        }
+    }
+    false
+}
+
+pub fn format_http_date(ns: i64) -> str {
+    let ts = std.time.Timestamp { ns: ns }
+    let dt = std.time.utc(ts)
+    std.time.format_civil(dt, "%a, %d %b %Y %H:%M:%S GMT")
+}
+
+pub fn month_number(name: str) -> u8 {
+    if name == "Jan" { return 1 }
+    if name == "Feb" { return 2 }
+    if name == "Mar" { return 3 }
+    if name == "Apr" { return 4 }
+    if name == "May" { return 5 }
+    if name == "Jun" { return 6 }
+    if name == "Jul" { return 7 }
+    if name == "Aug" { return 8 }
+    if name == "Sep" { return 9 }
+    if name == "Oct" { return 10 }
+    if name == "Nov" { return 11 }
+    if name == "Dec" { return 12 }
+    0
+}
+
+pub fn parse_http_date(s: str) -> Option<i64> {
+    let t = s.trim()
+    let parts = t.split(" ")
+    if parts.len() < 5 {
+        return .None
+    }
+    let day_text = if parts.len() >= 6 { parts[1].clone() } else { parts[0].clone() }
+    let mon_text = if parts.len() >= 6 { parts[2].clone() } else { parts[1].clone() }
+    let year_text = if parts.len() >= 6 { parts[3].clone() } else { parts[2].clone() }
+    let time_text = if parts.len() >= 6 { parts[4].clone() } else { parts[3].clone() }
+    let day = try { std.num.parse_u64(day_text.trim())? } catch { std.Malformed { .. } => 0, std.Overflow {} => 0 }
+    let year = try { std.num.parse_i64(year_text.trim())? } catch { std.Malformed { .. } => 0, std.Overflow {} => 0 }
+    let mon = month_number(mon_text.trim()).to_i64()
+    if day == 0 || year == 0 || mon == 0 {
+        return .None
+    }
+    let tparts = time_text.split(":")
+    if tparts.len() != 3 {
+        return .None
+    }
+    let hh = try { std.num.parse_u64(tparts[0].trim())? } catch { std.Malformed { .. } => 0, std.Overflow {} => 0 }
+    let mm = try { std.num.parse_u64(tparts[1].trim())? } catch { std.Malformed { .. } => 0, std.Overflow {} => 0 }
+    let ss = try { std.num.parse_u64(tparts[2].trim())? } catch { std.Malformed { .. } => 0, std.Overflow {} => 0 }
+    let y = year - (if mon <= 2 { 1 } else { 0 })
+    let era = if y >= 0 { y / 400 } else { (y - 399) / 400 }
+    let yoe = y - era * 400
+    let m = mon
+    let doy = (153 * (m + (if m > 2 { -3 } else { 9 })) + 2) / 5 + day.to_i64() - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    let days = era * 146097 + doe - 719468
+    .Some(days * 86400 + hh.to_i64() * 3600 + mm.to_i64() * 60 + ss.to_i64())
+}
+
+pub fn etag_matches(header: str, etag: str) -> bool {
+    let t = header.trim().clone()
+    let h2: str = if t.starts_with("W/") { t[2..t.len()].clone() } else { t.clone() }
+    let h2t = h2.trim().clone()
+    let at = etag.trim().clone()
+    let a = strip_quotes(h2t.trim())
+    let b = strip_quotes(at.trim())
+    a == b
+}
+
+pub fn strip_quotes(s: str) -> str {
+    let t = s.trim()
+    if t.len() >= 2 && t.starts_with("\"") && t.ends_with("\"") {
+        return t[1..t.len() - 1].clone()
+    }
+    t.clone()
+}

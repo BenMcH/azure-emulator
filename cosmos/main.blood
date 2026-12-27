@@ -1,0 +1,1210 @@
+namespace cosmos
+
+pub const DEFAULT_PORT: str = "8081"
+pub const LOOPBACK: u32 = 2130706433
+pub const LISTENER: u64 = 9223372036854775808
+
+pub struct Header {
+    name: str,
+    value: str,
+}
+
+pub struct QueryPair {
+    name: str,
+    value: str,
+}
+
+pub struct HttpRequest {
+    method: str,
+    path: str,
+    query: Vec<QueryPair>,
+    headers: Vec<Header>,
+    body: str,
+}
+
+pub struct HttpResponse {
+    status: u16,
+    reason: str,
+    content_type: str,
+    body: std.bytes.Bytes,
+    etag: str,
+    headers: Vec<Header>,
+}
+
+pub struct Server {
+    store: Store,
+    conns: Map<i32, Conn>,
+}
+
+pub struct Conn {
+    inbox: std.bytes.Bytes,
+    outbox: std.bytes.Bytes,
+    responded: bool,
+}
+
+pub enum ParseState {
+    NeedMore
+    Bad { detail: str }
+    Ready { request: HttpRequest }
+}
+
+@derive(Copy)
+pub enum Step {
+    Moved { n: u64 }
+    Blocked
+    Ended
+    Failed
+}
+
+pub fn Conn.new() -> Conn {
+    Conn {
+        inbox: std.bytes.Bytes.with_capacity(8192),
+        outbox: std.bytes.Bytes.with_capacity(8192),
+        responded: false,
+    }
+}
+
+pub fn Server.new() -> Server {
+    Server { store: Store.new(), conns: Map.new() }
+}
+
+pub fn empty_body() -> std.bytes.Bytes {
+    std.bytes.Bytes.with_capacity(0)
+}
+
+pub fn Step.of(err: std.sys.IoError) -> Step {
+    match err.kind {
+        .WouldBlock => .Blocked,
+        .Other(code) => if code == std.os.EINTR { .Blocked } else { .Failed },
+        _ => .Failed,
+    }
+}
+
+pub fn read_some(fd: i32, mut into: std.bytes.Bytes) -> Step needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let got: Step = try {
+        let n = std.sys.Net.recv_upto(f, mut into, 65536)?
+        if n == 0 { .Ended } else { .Moved(n) }
+    } catch { err => Step.of(err) }
+    let _ = std.os.into_raw(move f)
+    got
+}
+
+pub fn write_some(fd: i32, tx: std.bytes.Bytes, from: u64) -> Step needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let put: Step = try {
+        .Moved(std.sys.Net.send_from(f, tx, from)?)
+    } catch { err => Step.of(err) }
+    let _ = std.os.into_raw(move f)
+    put
+}
+
+pub fn close_fd(fd: i32) needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    std.sys.Net.close_quiet(move f)
+}
+
+pub fn watch_token(mut poll: std.sys.Poller, fd: i32, raw: u64, interest: std.sys.Interest) -> bool needs { std.sys.Poll } {
+    let token = std.sys.Token { raw: raw }
+    try {
+        std.sys.Poll.modify(mut poll, fd, token, interest)?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => {
+            try {
+                std.sys.Poll.register(mut poll, fd, token, interest)?
+                true
+            } catch {
+                std.sys.IoError { kind: _, path: _ } => false,
+            }
+        },
+    }
+}
+
+pub fn watch(mut poll: std.sys.Poller, fd: i32, interest: std.sys.Interest) -> bool needs { std.sys.Poll } {
+    watch_token(mut poll, fd, fd.to_u64() + 1, interest)
+}
+
+pub fn find_header_end(data: [u8]) -> Option<u64> {
+    if data.len() < 4 {
+        return .None
+    }
+    let i: u64 = 0
+    while i + 3 < data.len() {
+        if data[i] == 13 && data[i + 1] == 10 && data[i + 2] == 13 && data[i + 3] == 10 {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn strip_absolute_target(target: str) -> str {
+    let start: u64 = 0
+    if target.starts_with("http://") {
+        start = 7
+    } else if target.starts_with("https://") {
+        start = 8
+    }
+    if start > 0 {
+        let i = start
+        while i < target.len() {
+            if target.byte(i) == '/' {
+                return target[i..target.len()].clone()
+            }
+            i += 1
+        }
+        return "/".clone()
+    }
+    target.clone()
+}
+
+pub fn parse_request(data: [u8]) -> ParseState {
+    let header_end = match find_header_end(data) {
+        .Some(value) => value,
+        .None => {
+            if data.len() > 1048576 {
+                return .Bad { detail: "The HTTP request headers are too large." }
+            }
+            return .NeedMore
+        },
+    }
+    let header_bytes = data[0..header_end]
+    let header_text: str = try {
+        std.text.from_utf8_slice(header_bytes)?
+    } catch {
+        std.Malformed { .. } => return .Bad { detail: "The HTTP request headers are not valid UTF-8." },
+    }
+    let lines = header_text.split("\r\n")
+    if lines.len() == 0 {
+        return .Bad { detail: "The HTTP request line is missing." }
+    }
+    let request_parts = lines[0].split(" ")
+    if request_parts.len() < 2 {
+        return .Bad { detail: "The HTTP request line is malformed." }
+    }
+    let method = request_parts[0].clone()
+    let raw_target = request_parts[1].clone()
+    let target = strip_absolute_target(raw_target)
+    let headers = Vec.new()
+    let content_length: u64 = 0
+    for i in 1..lines.len() {
+        let line = lines[i]
+        if line.len() == 0 {
+            continue
+        }
+        let colon = try { line.find(":")? } catch {
+            std.NotFound {} => return .Bad { detail: "An HTTP header is missing ':'." },
+        }
+        let name = ascii_lower(line[0..colon].trim())
+        let value = line[colon + 1..line.len()].trim().clone()
+        if name == "content-length" {
+            let parsed: u64 = try { std.num.parse_u64(value)? } catch {
+                std.Malformed { .. } => return .Bad { detail: "The Content-Length header is invalid." },
+                std.Overflow {} => return .Bad { detail: "The Content-Length header is too large." },
+            }
+            content_length = parsed
+        }
+        headers.push(Header { name: name, value: value })
+    }
+    let total = header_end + 4 + content_length
+    if data.len() < total {
+        return .NeedMore
+    }
+    let body_bytes = data[header_end + 4..total]
+    let body: str = try {
+        std.text.from_utf8_slice(body_bytes)?
+    } catch {
+        std.Malformed { .. } => return .Bad { detail: "The HTTP request body is not valid UTF-8." },
+    }
+    let question = try { target.find("?")? } catch { std.NotFound {} => std.u64.MAX }
+    let raw_path = if question == std.u64.MAX { target.clone() } else { target[0..question].clone() }
+    let raw_query = if question == std.u64.MAX { "" } else { target[question + 1..target.len()].clone() }
+    let query: Vec<QueryPair> = try {
+        parse_query(raw_query)?
+    } catch {
+        ApiError { status: _, code: _, message: detail } => return .Bad { detail: detail },
+    }
+    .Ready { request: HttpRequest { method: method, path: raw_path, query: query, headers: headers, body: body } }
+}
+
+pub fn header_opt(req: HttpRequest, name: str) -> Option<str> {
+    let i: u64 = 0
+    while i < req.headers.len() {
+        if std.text.eq_ignore_ascii_case(req.headers[i].name, name) {
+            return .Some(req.headers[i].value.clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn request_header(req: HttpRequest, name: str) -> str {
+    match header_opt(req, name) {
+        .Some(v) => v,
+        .None => "".clone(),
+    }
+}
+
+pub fn parse_u64_header(req: HttpRequest, name: str, fallback: u64) -> u64 {
+    let raw = request_header(req, name)
+    if raw.trim().len() == 0 {
+        return fallback
+    }
+    try { std.num.parse_u64(raw.trim())? } catch { _ => fallback }
+}
+
+pub fn parse_max_items(req: HttpRequest) -> u64 {
+    parse_u64_header(req, "x-ms-max-item-count", 0)
+}
+
+pub fn parse_continuation(req: HttpRequest) -> str {
+    request_header(req, "x-ms-continuation").trim().clone()
+}
+
+pub fn reason_phrase(status: u16) -> str {
+    if status == 200 { "OK" }
+    else if status == 201 { "Created" }
+    else if status == 202 { "Accepted" }
+    else if status == 204 { "No Content" }
+    else if status == 304 { "Not Modified" }
+    else if status == 400 { "Bad Request" }
+    else if status == 401 { "Unauthorized" }
+    else if status == 403 { "Forbidden" }
+    else if status == 404 { "Not Found" }
+    else if status == 405 { "Method Not Allowed" }
+    else if status == 409 { "Conflict" }
+    else if status == 412 { "Precondition Failed" }
+    else if status == 413 { "Request Entity Too Large" }
+    else if status == 500 { "Internal Server Error" }
+    else if status == 501 { "Not Implemented" }
+    else { "OK" }
+}
+
+pub fn response(status: u16, content_type: str, move body: std.bytes.Bytes, etag: str) -> HttpResponse {
+    HttpResponse {
+        status: status,
+        reason: reason_phrase(status),
+        content_type: content_type.clone(),
+        body: body,
+        etag: etag.clone(),
+        headers: Vec.new(),
+    }
+}
+
+pub fn text_into_bytes(text: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(text.len())
+    b.push_str(text)
+    b
+}
+
+pub fn json_bytes_response(status: u16, body: JVal, etag: str) -> HttpResponse {
+    let b = std.bytes.Bytes.with_capacity(128)
+    write_jval(mut b, body)
+    response(status, "application/json".clone(), move b, etag)
+}
+
+pub fn json_text_response(status: u16, body: str, etag: str) -> HttpResponse {
+    let b = text_into_bytes(body)
+    response(status, "application/json".clone(), move b, etag)
+}
+
+pub fn empty_response(status: u16, etag: str) -> HttpResponse {
+    response(status, "".clone(), empty_body(), etag)
+}
+
+pub fn add_header(mut r: HttpResponse, name: str, value: str) {
+    r.headers.push(Header { name: name.clone(), value: value.clone() })
+}
+
+pub fn render_error(err: ApiError) -> str {
+    let out = std.bytes.Bytes.with_capacity(128)
+    out.push_str("{\"code\":")
+    write_jstr(mut out, err.code)
+    out.push_str(",\"message\":")
+    write_jstr(mut out, err.message)
+    out.push_str("}")
+    out.to_str() ?? "{}"
+}
+
+pub fn error_response(err: ApiError) -> HttpResponse {
+    let r = json_text_response(err.status, render_error(err), "")
+    add_header(mut r, "x-ms-error-code", err.code)
+    r
+}
+
+pub fn render_response(resp: HttpResponse, head: bool, seq: u64, activity: str, now_ns: i64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(512 + resp.body.len())
+    out.push_str("HTTP/1.1 ")
+    out.push_str(std.text.show(resp.status.to_u64()))
+    out.push_str(" ")
+    out.push_str(resp.reason)
+    out.push_str("\r\n")
+    if resp.content_type.len() > 0 {
+        out.push_str("Content-Type: ")
+        out.push_str(resp.content_type)
+        out.push_str("\r\n")
+    }
+    if resp.etag.len() > 0 {
+        out.push_str("ETag: ")
+        out.push_str(resp.etag)
+        out.push_str("\r\n")
+    }
+    for i in 0..resp.headers.len() {
+        out.push_str(resp.headers[i].name)
+        out.push_str(": ")
+        out.push_str(resp.headers[i].value)
+        out.push_str("\r\n")
+    }
+    out.push_str("Date: ")
+    out.push_str(format_http_date(now_ns))
+    out.push_str("\r\n")
+    out.push_str("x-ms-request-id: ")
+    out.push_str(std.text.show(seq))
+    out.push_str("\r\n")
+    out.push_str("x-ms-activity-id: ")
+    out.push_str(if activity.len() > 0 { activity } else { std.text.show(seq) })
+    out.push_str("\r\n")
+    out.push_str("x-ms-version: 2020-07-15\r\n")
+    out.push_str("x-ms-request-charge: 1\r\n")
+    out.push_str("Content-Length: ")
+    out.push_str(std.text.show(resp.body.len()))
+    out.push_str("\r\n")
+    out.push_str("Connection: close\r\n\r\n")
+    if !head && resp.body.len() > 0 {
+        out.push_bytes(resp.body.view_of())
+    }
+    out
+}
+
+pub fn decode_segment(s: str) -> str fails { ApiError } {
+    percent_decode_raw(s, false)
+}
+
+pub fn split_path(path: str) -> Vec<str> fails { ApiError } {
+    let out = Vec.new()
+    let start: u64 = 0
+    let end = path.len()
+    while start < end && path.byte(start) == '/' {
+        start += 1
+    }
+    while end > start && path.byte(end - 1) == '/' {
+        end -= 1
+    }
+    if start == end {
+        return out
+    }
+    let seg_start = start
+    let i = start
+    while i <= end {
+        if i == end || path.byte(i) == '/' {
+            if i > seg_start {
+                out.push(decode_segment(path[seg_start..i])?)
+            }
+            seg_start = i + 1
+        }
+        i += 1
+    }
+    out
+}
+
+fn account_json(req: HttpRequest) -> JVal {
+    let host = request_header(req, "host")
+    let ep = if host.len() > 0 {
+        "http://${host}/"
+    } else {
+        "http://127.0.0.1:${DEFAULT_PORT}/"
+    }
+    let fields = Vec.new()
+    fields.push(field("id", JVal.Str("localhost".clone())))
+    fields.push(field("_rid", JVal.Str("localhost".clone())))
+    fields.push(field("media", JVal.Str("".clone())))
+    let loc = Vec.new()
+    loc.push(field("name", JVal.Str("Local".clone())))
+    loc.push(field("databaseAccountEndpoint", JVal.Str(ep.clone())))
+    let locs_w = Vec.new()
+    locs_w.push(JVal.Obj(loc.clone()))
+    let locs_r = Vec.new()
+    locs_r.push(JVal.Obj(loc))
+    fields.push(field("writableLocations", JVal.Arr(locs_w)))
+    fields.push(field("readableLocations", JVal.Arr(locs_r)))
+    fields.push(field("enableMultipleWriteLocations", JVal.Bool(false)))
+    let cp = Vec.new()
+    cp.push(field("defaultConsistencyLevel", JVal.Str("Session".clone())))
+    fields.push(field("userConsistencyPolicy", JVal.Obj(cp)))
+    fields.push(field("enablePerPartitionFailoverBehavior", JVal.Bool(false)))
+    JVal.Obj(fields)
+}
+
+fn parse_feed_offset(token: str) -> u64 {
+    if token.len() == 0 { return 0 }
+    let pos = try { token.find(":")? } catch { std.NotFound {} => std.u64.MAX }
+    let raw = if pos == std.u64.MAX { token.clone() } else { token[pos + 1..token.len()].clone() }
+    try { std.num.parse_u64(raw.trim())? } catch { _ => 0 }
+}
+
+fn body_array_response(key: str, docs: Vec<JVal>, continuation: str) -> HttpResponse {
+    let count = docs.len()
+    let items = Vec.with_capacity(count)
+    for d in docs {
+        items.push(jv_clone(d))
+    }
+    let page = JVal.Arr(items)
+    let fields = Vec.new()
+    fields.push(field(key, page))
+    fields.push(field("_count", JVal.Num(std.text.show(count))))
+    let r = json_bytes_response(200, JVal.Obj(fields), "")
+    if continuation.len() > 0 {
+        add_header(mut r, "x-ms-continuation", continuation)
+    }
+    r
+}
+
+fn feed_page(docs: Vec<JVal>, page_size: u64, continuation: str) -> QueryPage {
+    let result = Vec.new()
+    let total = docs.len()
+    let start0 = parse_feed_offset(continuation)
+    let start = if start0 > total { total } else { start0 }
+    let count = if page_size == 0 { 1000 } else { page_size }
+    let end = start + count
+    if end > total { end = total }
+    if start > end { start = end }
+    let i = start
+    while i < end {
+        result.push(jv_clone(docs[i]))
+        i += 1
+    }
+    let next = if end < total { "cs:${end}" } else { "".clone() }
+    QueryPage { docs: result, continuation: next }
+}
+
+fn query_from_body(body: JVal, docs: Vec<JVal>, req: HttpRequest) -> HttpResponse fails { ApiError } {
+    let src = match extract_query_text(jv_clone(body)) {
+        .Some(s) => s,
+        .None => fail bad_request("BadRequest", "The query request must contain a string query."),
+    }
+    let params = parse_parameters(jv_clone(body))?
+    let page = run_query_page(src, params, docs, parse_max_items(req), parse_continuation(req))?
+    body_array_response("Documents", page.docs, page.continuation)
+}
+
+fn query_resource_body(body: JVal, docs: Vec<JVal>, req: HttpRequest, key: str) -> HttpResponse fails { ApiError } {
+    let src = match extract_query_text(jv_clone(body)) {
+        .Some(s) => s,
+        .None => fail bad_request("BadRequest", "The query request must contain a string query."),
+    }
+    let params = parse_parameters(jv_clone(body))?
+    let page = run_query_page(src, params, docs, parse_max_items(req), parse_continuation(req))?
+    body_array_response(key, page.docs, page.continuation)
+}
+
+fn is_query_request(req: HttpRequest) -> bool {
+    let isq = request_header(req, "x-ms-documentdb-isquery")
+    if std.text.eq_ignore_ascii_case(isq.trim(), "true") {
+        return true
+    }
+    let ct = ascii_lower(request_header(req, "content-type"))
+    ct.contains("query+json")
+}
+
+fn is_batch_request(req: HttpRequest) -> bool {
+    let v = request_header(req, "x-ms-cosmos-is-batch-request")
+    std.text.eq_ignore_ascii_case(v.trim(), "true") || request_header(req, "x-ms-cosmos-is-batch-request").trim() == "1"
+}
+
+fn is_upsert_request(req: HttpRequest) -> bool {
+    let v = request_header(req, "x-ms-documentdb-is-upsert")
+    std.text.eq_ignore_ascii_case(v.trim(), "true") || v.trim() == "1"
+}
+
+fn item_write_response(view: ItemView, status_created: bool, req: HttpRequest) -> HttpResponse {
+    let prefer = ascii_lower(request_header(req, "prefer"))
+    let status = if status_created { 201u16 } else { 200u16 }
+    if prefer.contains("return=minimal") {
+        return empty_response(status, view.etag)
+    }
+    json_bytes_response(status, view.doc, view.etag)
+}
+
+fn handle_query_pkranges(req: HttpRequest, rid: str) -> HttpResponse {
+    let etag = "\"pkranges-${rid}\""
+    let inm = request_header(req, "if-none-match").trim()
+    if inm.len() > 0 && (inm == etag || inm == "*") {
+        return empty_response(304, etag)
+    }
+    let body = "{\"PartitionKeyRanges\":[{\"id\":\"0\",\"minInclusive\":\"\",\"maxExclusive\":\"FF\",\"ridPrefix\":0,\"throughputFraction\":1,\"status\":\"online\",\"parents\":[],\"ownedArchivalRanges\":[],\"lsn\":1}],\"_count\":1}"
+    let r = json_text_response(200, body.clone(), etag)
+    r
+}
+
+fn make_batch_result(status: u16, etag: str, body: Option<JVal>) -> JVal {
+    let fields = Vec.new()
+    fields.push(field("statusCode", JVal.Num(std.text.show(status))))
+    fields.push(field("subStatusCode", JVal.Num("0".clone())))
+    fields.push(field("requestCharge", JVal.Num("1.0".clone())))
+    fields.push(field("eTag", JVal.Str(etag.clone())))
+    match body {
+        .Some(b) => fields.push(field("resourceBody", b)),
+        .None => fields.push(field("resourceBody", JVal.Obj(Vec.new()))),
+    }
+    JVal.Obj(fields)
+}
+
+fn make_batch_error_result(status: u16, code: str, message: str) -> JVal {
+    let eb = Vec.new()
+    eb.push(field("code", JVal.Str(code.clone())))
+    eb.push(field("message", JVal.Str(message.clone())))
+    let fields = Vec.new()
+    fields.push(field("statusCode", JVal.Num(std.text.show(status))))
+    fields.push(field("subStatusCode", JVal.Num("0".clone())))
+    fields.push(field("requestCharge", JVal.Num("0.0".clone())))
+    fields.push(field("eTag", JVal.Str("".clone())))
+    fields.push(field("resourceBody", JVal.Obj(eb)))
+    JVal.Obj(fields)
+}
+
+fn make_batch_424() -> JVal {
+    let fields = Vec.new()
+    fields.push(field("statusCode", JVal.Num("424".clone())))
+    fields.push(field("subStatusCode", JVal.Num("0".clone())))
+    fields.push(field("requestCharge", JVal.Num("0.0".clone())))
+    fields.push(field("eTag", JVal.Str("".clone())))
+    fields.push(field("resourceBody", JVal.Obj(Vec.new())))
+    JVal.Obj(fields)
+}
+
+fn batch_if_match(op: JVal) -> str {
+    match jv_get(op, "ifMatch") {
+        .Some(JVal.Str(s)) => s,
+        _ => "".clone(),
+    }
+}
+
+fn batch_if_none_match(op: JVal) -> str {
+    match jv_get(op, "ifNoneMatch") {
+        .Some(JVal.Str(s)) => s,
+        _ => "".clone(),
+    }
+}
+
+fn batch_resource_id(op: JVal) -> Option<str> {
+    match jv_get(op, "id") {
+        .Some(JVal.Str(s)) => .Some(s),
+        _ => match jv_get(op, "resourceBody") {
+            .Some(rb) => jv_get_str(rb, "id"),
+            .None => .None,
+        },
+    }
+}
+
+fn handle_batch(mut s: Store, db_id: str, coll_id: str, req: HttpRequest, now_ns: i64) -> HttpResponse fails { ApiError } {
+    if !container_has_context(s, db_id, coll_id) {
+        fail err_not_found("The specified collection does not exist.")
+    }
+    let body = match parse_jval(req.body) {
+        .Some(v) => v,
+        .None => fail err_bad_json(),
+    }
+    let ops = match jv_clone(body) {
+        .Arr(items) => items,
+        _ => fail bad_request("BadRequest", "A batch request body must be a JSON array."),
+    }
+    let pk_header = request_header(req, "x-ms-documentdb-partitionkey").trim().clone()
+    let snapshot = snapshot_items(s, db_id, coll_id) ?? Vec.new()
+    let results = Vec.with_capacity(ops.len())
+    let failed = false
+    let fail_index: u64 = 0
+    let fail_status: u16 = 0
+    let fail_code = "BadRequest".clone()
+    let fail_message = "".clone()
+    let i: u64 = 0
+    while i < ops.len() {
+        let op = jv_clone(ops[i])
+        let op_type = ascii_lower(match jv_get_str(jv_clone(op), "operationType") {
+            .Some(v) => v,
+            .None => "".clone(),
+        })
+        let ifm = batch_if_match(jv_clone(op))
+        let ifn = batch_if_none_match(jv_clone(op))
+        let op_result: Result<JVal, ApiError> = try {
+            if op_type == "create" || op_type == "upsert" {
+                let rb = match jv_get(jv_clone(op), "resourceBody") {
+                    .Some(v) => v,
+                    .None => fail err_bad_json(),
+                }
+                let view = create_or_upsert_item(mut s, db_id, coll_id, rb, pk_header.clone(), op_type == "upsert", ifm, ifn, now_ns)?
+                let status = if view.created { 201u16 } else { 200u16 }
+                .Ok(make_batch_result(status, view.etag, .Some(view.doc)))
+            } else if op_type == "read" {
+                let id = match batch_resource_id(jv_clone(op)) {
+                    .Some(v) => v,
+                    .None => fail err_invalid_id(),
+                }
+                let view_opt = get_item(s, db_id, coll_id, id, pk_header.clone())?
+                let view = match view_opt {
+                    .Some(v) => v,
+                    .None => fail err_not_found("Entity with the specified id does not exist in the system."),
+                }
+                .Ok(make_batch_result(200, view.etag, .Some(view.doc)))
+            } else if op_type == "replace" {
+                let id = match batch_resource_id(jv_clone(op)) {
+                    .Some(v) => v,
+                    .None => fail err_invalid_id(),
+                }
+                let rb = match jv_get(jv_clone(op), "resourceBody") {
+                    .Some(v) => v,
+                    .None => fail err_bad_json(),
+                }
+                let view = replace_item(mut s, db_id, coll_id, id, rb, pk_header.clone(), ifm, ifn, now_ns)?
+                .Ok(make_batch_result(200, view.etag, .Some(view.doc)))
+            } else if op_type == "patch" {
+                let id = match batch_resource_id(jv_clone(op)) {
+                    .Some(v) => v,
+                    .None => fail err_invalid_id(),
+                }
+                let rb = match jv_get(jv_clone(op), "resourceBody") {
+                    .Some(v) => v,
+                    .None => fail err_bad_json(),
+                }
+                let view = patch_item(mut s, db_id, coll_id, id, rb, pk_header.clone(), ifm, ifn, now_ns)?
+                .Ok(make_batch_result(200, view.etag, .Some(view.doc)))
+            } else if op_type == "delete" {
+                let id = match batch_resource_id(jv_clone(op)) {
+                    .Some(v) => v,
+                    .None => fail err_invalid_id(),
+                }
+                let etag = delete_item(mut s, db_id, coll_id, id, pk_header.clone(), ifm, ifn)?
+                .Ok(make_batch_result(204, etag, .None))
+            } else {
+                fail bad_request("BadRequest", "The batch operation type '${op_type}' is not supported.")
+            }
+        } catch {
+            err => .Err(err),
+        }
+        match op_result {
+            .Ok(v) => results.push(v),
+            .Err(err) => {
+                failed = true
+                fail_index = i
+                fail_status = err.status
+                fail_code = err.code.clone()
+                fail_message = err.message.clone()
+            },
+        }
+        if failed {
+            break
+        }
+        i += 1
+    }
+    let out = Vec.with_capacity(ops.len())
+    if failed {
+        restore_items(mut s, db_id, coll_id, snapshot)
+        let j: u64 = 0
+        while j < ops.len() {
+            if j == fail_index {
+                out.push(make_batch_error_result(fail_status, fail_code.clone(), fail_message.clone()))
+            } else {
+                out.push(make_batch_424())
+            }
+            j += 1
+        }
+    } else {
+        for r in results {
+            out.push(jv_clone(r))
+        }
+    }
+    json_bytes_response(200, JVal.Arr(out), "")
+}
+
+pub fn route(mut s: Store, req: HttpRequest, now_ns: i64) -> HttpResponse fails { ApiError } {
+    purge_expired(mut s, now_ns)
+    let method = req.method.clone()
+    let segs = split_path(req.path.clone())?
+    let n = segs.len()
+    if n == 0 {
+        if method == "GET" {
+            return json_bytes_response(200, account_json(req), "")
+        }
+        fail err_route_not_found()
+    }
+    if n == 1 && segs[0] == "health" && method == "GET" {
+        return json_text_response(200, "{\"status\":\"ok\",\"service\":\"cosmos\"}".clone(), "")
+    }
+    if segs[0] != "dbs" {
+        fail err_route_not_found()
+    }
+    if n == 1 {
+        if method == "POST" {
+            let body = parse_body_object(req.body)?
+            if is_query_request(req) {
+                let docs = list_databases(s)
+                return query_resource_body(body, docs, req, "Databases")?
+            }
+            let out = create_database(mut s, body, now_ns)?
+            let etag = match jv_get(out, "_etag") {
+                .Some(JVal.Str(e)) => e,
+                _ => "".clone(),
+            }
+            return json_bytes_response(201, out, etag)
+        }
+        if method == "GET" {
+            let docs = list_databases(s)
+            let page = feed_page(docs, parse_max_items(req), parse_continuation(req))
+            return body_array_response("Databases", page.docs, page.continuation)
+        }
+        fail err_method_not_allowed()
+    }
+    let db_id = segs[1]
+    if n == 2 {
+        if method == "GET" {
+            match read_database(s, db_id) {
+                .Some(v) => {
+                    let etag = read_database_etag(s, db_id) ?? "".clone()
+                    return json_bytes_response(200, v, etag)
+                },
+                .None => fail err_not_found("The specified database does not exist."),
+            }
+        }
+        if method == "PUT" {
+            let body = parse_body_object(req.body)?
+            let old_etag = read_database_etag(s, db_id) ?? "".clone()
+            if old_etag.len() > 0 {
+                let ifm = request_header(req, "if-match").trim().clone()
+                let ifn = request_header(req, "if-none-match").trim().clone()
+                if ifm.len() > 0 && ifm != "*" && ifm != old_etag {
+                    fail err_precondition("The specified precondition is not met.")
+                }
+                if ifn.len() > 0 && (ifn == "*" || ifn == old_etag) {
+                    fail err_precondition("The specified precondition is not met.")
+                }
+            }
+            let out = replace_database(mut s, db_id, body, now_ns)?
+            let etag = match jv_get(out, "_etag") {
+                .Some(JVal.Str(e)) => e,
+                _ => "".clone(),
+            }
+            return json_bytes_response(200, out, etag)
+        }
+        if method == "DELETE" {
+            let old_etag = read_database_etag(s, db_id) ?? "".clone()
+            if old_etag.len() > 0 {
+                let ifm = request_header(req, "if-match").trim().clone()
+                if ifm.len() > 0 && ifm != "*" && ifm != old_etag {
+                    fail err_precondition("The specified precondition is not met.")
+                }
+            }
+            let _ = delete_database(mut s, db_id)?
+            return empty_response(204, "")
+        }
+        fail err_method_not_allowed()
+    }
+    if segs[2] != "colls" {
+        fail err_route_not_found()
+    }
+    if n == 3 {
+        if method == "POST" {
+            let body = parse_body_object(req.body)?
+            if is_query_request(req) {
+                let docs = match list_containers(s, db_id) {
+                    .Some(v) => v,
+                    .None => fail err_not_found("The specified database does not exist."),
+                }
+                return query_resource_body(body, docs, req, "DocumentCollections")?
+            }
+            let out = create_container(mut s, db_id, body, now_ns)?
+            let etag = match jv_get(out, "_etag") {
+                .Some(JVal.Str(e)) => e,
+                _ => "".clone(),
+            }
+            return json_bytes_response(201, out, etag)
+        }
+        if method == "GET" {
+            let docs = match list_containers(s, db_id) {
+                .Some(v) => v,
+                .None => fail err_not_found("The specified database does not exist."),
+            }
+            let page = feed_page(docs, parse_max_items(req), parse_continuation(req))
+            return body_array_response("DocumentCollections", page.docs, page.continuation)
+        }
+        fail err_method_not_allowed()
+    }
+    let coll_id = segs[3]
+    if n == 4 {
+        if method == "GET" {
+            match read_container(s, db_id, coll_id) {
+                .Some(v) => {
+                    let etag = read_container_etag(s, db_id, coll_id) ?? "".clone()
+                    return json_bytes_response(200, v, etag)
+                },
+                .None => fail err_not_found("The specified collection does not exist."),
+            }
+        }
+        if method == "PUT" {
+            let body = parse_body_object(req.body)?
+            let old_etag = read_container_etag(s, db_id, coll_id) ?? "".clone()
+            if old_etag.len() > 0 {
+                let ifm = request_header(req, "if-match").trim().clone()
+                let ifn = request_header(req, "if-none-match").trim().clone()
+                if ifm.len() > 0 && ifm != "*" && ifm != old_etag {
+                    fail err_precondition("The specified precondition is not met.")
+                }
+                if ifn.len() > 0 && (ifn == "*" || ifn == old_etag) {
+                    fail err_precondition("The specified precondition is not met.")
+                }
+            }
+            let out = replace_container(mut s, db_id, coll_id, body, now_ns)?
+            let etag = match jv_get(out, "_etag") {
+                .Some(JVal.Str(e)) => e,
+                _ => "".clone(),
+            }
+            return json_bytes_response(200, out, etag)
+        }
+        if method == "DELETE" {
+            let old_etag = read_container_etag(s, db_id, coll_id) ?? "".clone()
+            if old_etag.len() > 0 {
+                let ifm = request_header(req, "if-match").trim().clone()
+                if ifm.len() > 0 && ifm != "*" && ifm != old_etag {
+                    fail err_precondition("The specified precondition is not met.")
+                }
+            }
+            let _ = delete_container(mut s, db_id, coll_id)?
+            return empty_response(204, "")
+        }
+        fail err_method_not_allowed()
+    }
+    let kind = segs[4]
+    if kind == "pkranges" && n == 5 {
+        if method == "GET" {
+            if !container_has_context(s, db_id, coll_id) {
+                fail err_not_found("The specified collection does not exist.")
+            }
+            return handle_query_pkranges(req, container_rid(s, db_id, coll_id))
+        }
+        fail err_method_not_allowed()
+    }
+    if kind == "operations" && n == 6 && segs[5] == "partitionkeydelete" && method == "POST" {
+        let pk = request_header(req, "x-ms-documentdb-partitionkey").trim().clone()
+        let ok = delete_items_by_pk(mut s, db_id, coll_id, pk)
+        if !ok && !container_has_context(s, db_id, coll_id) {
+            fail err_not_found("The specified collection does not exist.")
+        }
+        return empty_response(204, "")
+    }
+    if kind != "docs" {
+        fail err_route_not_found()
+    }
+    if n == 5 {
+        if method == "POST" {
+            if is_batch_request(req) {
+                return handle_batch(mut s, db_id, coll_id, req, now_ns)?
+            }
+            if is_query_request(req) {
+                let body = parse_body_object(req.body)?
+                let pk_header = request_header(req, "x-ms-documentdb-partitionkey").trim().clone()
+                let docs = match list_item_docs(s, db_id, coll_id, pk_header) {
+                    .Some(v) => v,
+                    .None => fail err_not_found("The specified collection does not exist."),
+                }
+                return query_from_body(body, docs, req)?
+            }
+            let body = parse_body_object(req.body)?
+            let pk_header = request_header(req, "x-ms-documentdb-partitionkey").trim().clone()
+            let ifm = request_header(req, "if-match").trim().clone()
+            let ifn = request_header(req, "if-none-match").trim().clone()
+            let view = create_or_upsert_item(mut s, db_id, coll_id, body, pk_header, is_upsert_request(req), ifm, ifn, now_ns)?
+            return item_write_response(view, view.created, req)
+        }
+        if method == "GET" {
+            let pk_header = request_header(req, "x-ms-documentdb-partitionkey").trim().clone()
+            let docs = match list_item_docs(s, db_id, coll_id, pk_header) {
+                .Some(v) => v,
+                .None => fail err_not_found("The specified collection does not exist."),
+            }
+            let page = feed_page(docs, parse_max_items(req), parse_continuation(req))
+            return body_array_response("Documents", page.docs, page.continuation)
+        }
+        fail err_method_not_allowed()
+    }
+    if n == 6 {
+        let id = segs[5]
+        if method == "GET" {
+            let pk_header = request_header(req, "x-ms-documentdb-partitionkey").trim().clone()
+            let view_opt = get_item(s, db_id, coll_id, id, pk_header)?
+            let view = match view_opt {
+                .Some(v) => v,
+                .None => fail err_not_found("Entity with the specified id does not exist in the system."),
+            }
+            let ifm = request_header(req, "if-match").trim().clone()
+            let ifn = request_header(req, "if-none-match").trim().clone()
+            if ifm.len() > 0 && ifm != "*" && ifm != view.etag {
+                fail err_precondition("The specified precondition is not met.")
+            }
+            if ifn.len() > 0 && (ifn == "*" || ifn == view.etag) {
+                return empty_response(304, view.etag)
+            }
+            return json_bytes_response(200, view.doc, view.etag)
+        }
+        if method == "PUT" {
+            let body = parse_body_object(req.body)?
+            let pk_header = request_header(req, "x-ms-documentdb-partitionkey").trim().clone()
+            let ifm = request_header(req, "if-match").trim().clone()
+            let ifn = request_header(req, "if-none-match").trim().clone()
+            let view = replace_item(mut s, db_id, coll_id, id, body, pk_header, ifm, ifn, now_ns)?
+            return item_write_response(view, false, req)
+        }
+        if method == "PATCH" {
+            let body = parse_body_object(req.body)?
+            let pk_header = request_header(req, "x-ms-documentdb-partitionkey").trim().clone()
+            let ifm = request_header(req, "if-match").trim().clone()
+            let ifn = request_header(req, "if-none-match").trim().clone()
+            let view = patch_item(mut s, db_id, coll_id, id, body, pk_header, ifm, ifn, now_ns)?
+            return item_write_response(view, false, req)
+        }
+        if method == "DELETE" {
+            let pk_header = request_header(req, "x-ms-documentdb-partitionkey").trim().clone()
+            let ifm = request_header(req, "if-match").trim().clone()
+            let ifn = request_header(req, "if-none-match").trim().clone()
+            let etag = delete_item(mut s, db_id, coll_id, id, pk_header, ifm, ifn)?
+            return empty_response(204, etag)
+        }
+        fail err_method_not_allowed()
+    }
+    fail err_route_not_found()
+}
+
+pub fn handle(mut srv: Server, req: HttpRequest, now_ns: i64) -> std.bytes.Bytes needs { std.sys.Clock } {
+    let head = req.method == "HEAD"
+    let activity = request_header(req, "x-ms-activity-id")
+    let resp = try {
+        route(mut srv.store, req, now_ns)?
+    } catch {
+        err => error_response(err),
+    }
+    let seq = srv.store.seq + srv.store.etag_seq + 1u64
+    render_response(resp, head, seq, activity, now_ns)
+}
+
+pub fn process_inbox(mut srv: Server, mut c: Conn) needs { std.sys.Clock } {
+    if c.responded {
+        return
+    }
+    match parse_request(c.inbox.view_of()) {
+        .NeedMore => {},
+        .Bad { detail: detail } => {
+            let resp = error_response(bad_request("BadRequest", detail))
+            let now_ns = std.time.wall_ns()
+            let bytes = render_response(resp, false, 1u64, "", now_ns)
+            c.outbox.push_bytes(bytes.view_of())
+            c.responded = true
+        },
+        .Ready { request: req } => {
+            let now_ns = std.time.wall_ns()
+            let bytes = handle(mut srv, req, now_ns)
+            c.outbox.push_bytes(bytes.view_of())
+            c.responded = true
+        },
+    }
+}
+
+pub fn flush(mut poll: std.sys.Poller, fd: i32, mut c: Conn) -> bool needs { std.sys.Poll, std.sys.Net } {
+    let sent: Step = loop (at: u64 = 0) {
+        if at == c.outbox.len() {
+            break .Moved(at)
+        }
+        match write_some(fd, c.outbox, at) {
+            .Moved(n) => continue(at + n),
+            .Blocked => break .Moved(at),
+            _ => break .Failed,
+        }
+    }
+    match sent {
+        .Moved(n) => {
+            c.outbox.consume(n)
+            if c.outbox.len() == 0 {
+                return !c.responded
+            }
+            watch(mut poll, fd, std.sys.Interest.of(.Writable))
+        },
+        _ => false,
+    }
+}
+
+pub fn hang_up(mut s: Server, mut poll: std.sys.Poller, fd: i32) needs { std.sys.Poll, std.sys.Net } {
+    let _ = s.conns.remove(fd)
+    std.sys.Poll.deregister(mut poll, fd) ?? ()
+    close_fd(fd)
+}
+
+pub fn accept_all(mut s: Server, mut poll: std.sys.Poller, listener: i32) needs { std.sys.Poll, std.sys.Net } {
+    loop {
+        let l = std.os.from_raw(listener)
+        let next: Option<std.os.Fd> = try {
+            .Some(std.sys.Net.accept_nonblocking(l)?)
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => .None,
+        }
+        let _ = std.os.into_raw(move l)
+        match next {
+            .None => break,
+            .Some(client) => {
+                let fd = std.os.into_raw(move client)
+                if watch(mut poll, fd, std.sys.Interest.of(.Readable)) {
+                    s.conns.insert(fd, Conn.new())
+                } else {
+                    close_fd(fd)
+                }
+                continue
+            },
+        }
+    }
+}
+
+pub fn on_client(mut s: Server, mut poll: std.sys.Poller, fd: i32, writable: bool, dead: bool) needs { std.sys.Poll, std.sys.Net, std.sys.Clock } {
+    if !s.conns.contains(fd) {
+        return
+    }
+    if dead {
+        hang_up(mut s, mut poll, fd)
+        return
+    }
+    let held = s.conns.remove(fd)
+    let .Some(c) = held else { return }
+    let open = if writable {
+        flush(mut poll, fd, mut c)
+    } else {
+        match read_some(fd, mut c.inbox) {
+            .Moved(_) => {
+                process_inbox(mut s, mut c)
+                if c.outbox.len() > 0 {
+                    flush(mut poll, fd, mut c)
+                } else {
+                    watch(mut poll, fd, std.sys.Interest.of(.Readable))
+                }
+            },
+            .Blocked => watch(mut poll, fd, std.sys.Interest.of(.Readable)),
+            _ => false,
+        }
+    }
+    if open {
+        s.conns.insert(fd, move c)
+    } else {
+        std.sys.Poll.deregister(mut poll, fd) ?? ()
+        close_fd(fd)
+    }
+}
+
+pub fn run(listener: i32, mut poll: std.sys.Poller, mut s: Server) -> std.sys.IoError needs { std.sys.Poll, std.sys.Net, std.sys.Clock } {
+    let watched = watch_token(mut poll, listener, LISTENER, std.sys.Interest.of(.Readable))
+    if !watched {
+        return std.sys.io(std.sys.IoKind.Invalid, "listener")
+    }
+    let ready = Vec.with_capacity(std.sys.POLL_BATCH)
+    loop {
+        let failed: Option<std.sys.IoError> = try {
+            let _ = std.sys.Poll.wait(mut poll, mut ready, .None)?
+            for i in 0..ready.len() {
+                let ev = ready[i]
+                if ev.token.raw == LISTENER {
+                    accept_all(mut s, mut poll, listener)
+                } else {
+                    on_client(mut s, mut poll, (ev.token.raw - 1).to_i32(), ev.writable, ev.hangup || ev.error)
+                }
+            }
+            .None
+        } catch {
+            err => .Some(err),
+        }
+        match failed {
+            .Some(value) => break value,
+            .None => continue,
+        }
+    }
+}
+
+pub fn serve(host_bits: u32, port: u16) needs { std.sys.Poll, std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(host_bits), port)
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true })? 
+    let blocked: Option<std.sys.IoError> = try {
+        std.sys.Net.set_nonblocking(listener, true)?
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    let raw = std.os.into_raw(move listener)
+    if blocked is .Some(value) {
+        close_fd(raw)
+        fail value
+    }
+    let poll: Option<std.sys.Poller> = try {
+        .Some(std.sys.Poll.open()?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => .None,
+    }
+    match poll {
+        .None => {
+            close_fd(raw)
+            fail std.sys.io(std.sys.IoKind.Invalid, "poll")
+        },
+        .Some(queue) => {
+            let q = queue
+            let state = Server.new()
+            let stopped = run(raw, mut q, mut state)
+            std.sys.Poll.close(mut q) ?? ()
+            close_fd(raw)
+            fail stopped
+        },
+    }
+}
+
+pub fn env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(value) => if value.len() > 0 { value } else { fallback.clone() },
+        .None => fallback.clone(),
+    }
+}
+
+pub fn configured_port() -> u64 needs { std.sys.Env } {
+    let env_port = std.sys.Env.var("COSMOS_PORT")
+    let text = match env_port {
+        .Some(value) => value,
+        .None => env_or("PORT", DEFAULT_PORT),
+    }
+    let n = try { std.num.parse_u64(text.trim())? } catch {
+        std.Malformed { .. } => 0,
+        std.Overflow {} => 0,
+    }
+    if n == 0 || n > 65535 { 0 } else { n }
+}
+
+pub fn configured_host() -> u32 needs { std.sys.Env } {
+    let text = env_or("COSMOS_HOST", "127.0.0.1")
+    let ip = try { std.sys.Ipv4Addr.parse(text.trim())? } catch {
+        std.Malformed { .. } => std.sys.Ipv4Addr.from_bits(LOOPBACK),
+    }
+    std.sys.Ipv4Addr.bits(ip)
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Net, std.sys.Clock } {
+    let port = configured_port()
+    if port == 0 {
+        std.sys.Stdio.eprintln("cosmos: COSMOS_PORT must be 1 to 65535")
+        return 1
+    }
+    let host = configured_host()
+    let bind_error: Option<std.sys.IoError> = try {
+        let _ = serve(host, port.to_u16())?
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    match bind_error {
+        .Some(err) => {
+            std.sys.Stdio.eprintln("cosmos: $err")
+            return 1
+        },
+        .None => {
+            std.sys.Stdio.eprintln("cosmos: stopped")
+            return 1
+        },
+    }
+}

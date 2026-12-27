@@ -1,0 +1,55 @@
+namespace keyvault
+
+test "secret name validation follows Key Vault rules" {
+    assert valid_name("my-secret-123")
+    assert valid_name("A")
+    assert !valid_name("")
+    assert !valid_name("has space")
+    assert !valid_name("bad_name")
+    let long: str = "a"
+    for _ in 0..127 { long.push("a") }
+    assert !valid_name(long)
+}
+
+test "percent decoding keeps plain text and decodes escapes" {
+    assert percent_decode("my-secret") == "my-secret"
+    assert percent_decode("a%20b%2Dc") == "a b-c"
+    assert percent_decode("%ZZ") == "%ZZ"
+}
+
+test "store set get versions update delete recover and purge" {
+    let store: Store = Store.new()
+    let host: str = "127.0.0.1:8443"
+    let r1: Response = handle_set_secret(mut store, host, "demo", "{\"value\":\"one\",\"tags\":{\"a\":\"b\"}}", 1000i64)
+    assert r1.status == 200u16
+    let r2: Response = handle_set_secret(mut store, host, "demo", "{\"value\":\"two\"}", 1001i64)
+    assert r2.status == 200u16
+    let latest: Response = handle_get_secret(store, host, "demo", "", 1002i64)
+    assert latest.status == 200u16
+    assert latest.body.contains("\"value\":\"two\"")
+    let versions: Response = handle_list_versions(store, host, "demo")
+    assert versions.status == 200u16
+    let u: Response = handle_update_secret(mut store, host, "demo", "", "{\"attributes\":{\"enabled\":false}}", 1003i64)
+    assert u.status == 200u16
+    let disabled: Response = handle_get_secret(store, host, "demo", "", 1004i64)
+    assert disabled.status == 403u16
+    handle_update_secret(mut store, host, "demo", "", "{\"attributes\":{\"enabled\":true}}", 1005i64)
+    let d: Response = handle_delete_secret(mut store, host, "demo", 1006i64)
+    assert d.status == 200u16
+    assert handle_get_secret(store, host, "demo", "", 1007i64).status == 404u16
+    assert handle_get_deleted_secret(store, host, "demo").status == 200u16
+    let rec: Response = handle_recover_deleted(mut store, host, "demo")
+    assert rec.status == 200u16
+    assert handle_get_secret(store, host, "demo", "", 1008i64).status == 200u16
+    handle_delete_secret(mut store, host, "demo", 1009i64)
+    assert handle_purge_deleted(mut store, "demo").status == 204u16
+    assert handle_get_deleted_secret(store, host, "demo").status == 404u16
+}
+
+test "expired secret is rejected" {
+    let store: Store = Store.new()
+    let host: str = "127.0.0.1:8443"
+    let r: Response = handle_set_secret(mut store, host, "old", "{\"value\":\"x\",\"attributes\":{\"exp\":100}}", 100i64)
+    assert r.status == 200u16
+    assert handle_get_secret(store, host, "old", "", 101i64).status == 403u16
+}

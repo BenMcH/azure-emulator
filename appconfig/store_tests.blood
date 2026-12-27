@@ -1,0 +1,74 @@
+namespace appconfig
+
+test "filters support wildcards, comma lists, escapes and the null label" {
+    assert filter_matches("app:*", "app:key")
+    assert !filter_matches("app:*", "other:key")
+    assert filter_matches("alpha,gamma", "gamma")
+    assert filter_matches("a\\,b,c", "a,b")
+    assert !filter_matches("a\\,b,c", "a")
+    assert glob_match("a\\*b", "a*b")
+    assert !glob_match("a\\*b", "axb")
+    let nul = std.text.from_scalar(0)
+    assert pattern_matches(nul, "")
+    assert !pattern_matches(nul, "prod")
+    assert normalize_label(nul) == ""
+    assert normalize_label("prod") == "prod"
+}
+
+test "store creates updates locks and deletes a key-value" {
+    let s = Store.new()
+    let tags = Vec.new()
+    tags.push(Tag { name: "env", value: "test" })
+    let input = KeyValueInput {
+        key: "app:key",
+        label: "prod",
+        value: "v1",
+        has_value: true,
+        content_type: "text/plain",
+        description: "desc",
+        tags: tags,
+    }
+    let created = s.put_checked(input, "", "", 100)?
+    assert created.value == "v1"
+    assert created.label == "prod"
+    assert created.etag == "e1"
+    let locked = s.lock_checked("app:key", "prod", "", "", 101)?
+    assert locked.locked
+    assert locked.etag != created.etag
+
+    let blocked = try {
+        s.put_checked(KeyValueInput {
+            key: "app:key",
+            label: "prod",
+            value: "v2",
+            has_value: true,
+            content_type: "",
+            description: "",
+            tags: Vec.new(),
+        }, "", "", 102)?
+        false
+    } catch {
+        ApiError { status: status, .. } => status == 409,
+    }
+    assert blocked
+
+    let unlocked = s.unlock_checked("app:key", "prod", locked.etag, "", 103)?
+    assert !unlocked.locked
+    let updated = s.put_checked(KeyValueInput {
+        key: "app:key",
+        label: "prod",
+        value: "v2",
+        has_value: true,
+        content_type: "",
+        description: "",
+        tags: Vec.new(),
+    }, unlocked.etag, "", 104)?
+    assert updated.value == "v2"
+    assert s.revisions_matching("app:key", true, "prod", true, Vec.new()).len() == 4
+    let removed = s.delete_checked("app:key", "prod", "", "")?
+    match removed {
+        .Some(value) => assert value.value == "v2",
+        .None => assert false,
+    }
+    assert s.items.len() == 0
+}

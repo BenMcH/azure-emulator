@@ -1,0 +1,680 @@
+namespace appconfig
+
+pub struct QueryPair {
+    name: str,
+    value: str,
+}
+
+pub fn hex_value(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' {
+        return .Some(c - '0')
+    }
+    if c >= 'a' && c <= 'f' {
+        return .Some(c - 'a' + 10)
+    }
+    if c >= 'A' && c <= 'F' {
+        return .Some(c - 'A' + 10)
+    }
+    .None
+}
+
+pub fn percent_decode(s: str, plus_space: bool) -> str fails { std.Malformed } {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '%' && i + 2 < s.len() {
+            let hi = hex_value(s.byte(i + 1))
+            let lo = hex_value(s.byte(i + 2))
+            match (hi, lo) {
+                (.Some(a), .Some(b)) => {
+                    out.push_byte(a * 16 + b)
+                    i += 3
+                    continue
+                },
+                _ => {},
+            }
+        }
+        if plus_space && c == '+' {
+            out.push_byte(' ')
+        } else {
+            out.push_byte(c)
+        }
+        i += 1
+    }
+    out.to_str()?
+}
+
+pub fn decode_path(s: str) -> str fails { ApiError } {
+    try { percent_decode(s, false)? } catch {
+        std.Malformed { .. } => fail bad_request("The request path is not valid UTF-8."),
+    }
+}
+
+pub fn parse_query(raw: str) -> Vec<QueryPair> fails { ApiError } {
+    let out = Vec.new()
+    if raw.len() == 0 {
+        return out
+    }
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= raw.len() {
+        if i == raw.len() || raw.byte(i) == '&' {
+            if i > start {
+                let part = raw[start..i]
+                let eq = try { part.find("=")? } catch { std.NotFound {} => std.u64.MAX }
+                let name_raw = if eq == std.u64.MAX { part } else { part[0..eq].clone() }
+                let value_raw = if eq == std.u64.MAX { "" } else { part[eq + 1..part.len()].clone() }
+                let name = try { percent_decode(name_raw, true)? } catch {
+                    std.Malformed { .. } => fail bad_request("The query string is not valid UTF-8."),
+                }
+                let value = try { percent_decode(value_raw, true)? } catch {
+                    std.Malformed { .. } => fail bad_request("The query string is not valid UTF-8."),
+                }
+                out.push(QueryPair { name: name, value: value })
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    out
+}
+
+pub fn query_find(pairs: Vec<QueryPair>, name: str) -> Option<str> {
+    for i in 0..pairs.len() {
+        if std.text.eq_ignore_ascii_case(pairs[i].name, name) {
+            return .Some(pairs[i].value.clone())
+        }
+    }
+    .None
+}
+
+pub fn query_all(pairs: Vec<QueryPair>, name: str) -> Vec<str> {
+    let out = Vec.new()
+    for i in 0..pairs.len() {
+        if std.text.eq_ignore_ascii_case(pairs[i].name, name) {
+            out.push(pairs[i].value.clone())
+        }
+    }
+    out
+}
+
+pub fn parse_header_name(s: str) -> str {
+    std.text.ascii_lower_str(s.trim())
+}
+
+pub fn field_present(select: Vec<str>, has_select: bool, name: str) -> bool {
+    if !has_select {
+        return true
+    }
+    for i in 0..select.len() {
+        if std.text.eq_ignore_ascii_case(select[i], name) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn select_param() -> str {
+    let out = std.text.with_capacity(7)
+    out.push("$")
+    out.push("select")
+    out
+}
+
+pub fn parse_select(pairs: Vec<QueryPair>) -> Vec<str> {
+    let out = Vec.new()
+    if query_find(pairs, select_param()) is .Some(value) {
+        let start: u64 = 0
+        let i: u64 = 0
+        while i <= value.len() {
+            if i == value.len() || value.byte(i) == ',' {
+                let item = value[start..i].trim()
+                if item.len() > 0 {
+                    out.push(item.clone())
+                }
+                start = i + 1
+            }
+            i += 1
+        }
+    }
+    out
+}
+
+pub fn push_kv_json(mut out: std.bytes.Bytes, kv: KeyValue, select: Vec<str>, has_select: bool) {
+    out.push_byte('{')
+    let first = true
+    if field_present(select, has_select, "etag") {
+        out.push_str("\"etag\":")
+        std.json.push_str(mut out, kv.etag)
+        first = false
+    }
+    if field_present(select, has_select, "key") {
+        if !first { out.push_byte(',') }
+        out.push_str("\"key\":")
+        std.json.push_str(mut out, kv.key)
+        first = false
+    }
+    if field_present(select, has_select, "label") {
+        if !first { out.push_byte(',') }
+        out.push_str("\"label\":")
+        if kv.label.len() == 0 {
+            out.push_str("null")
+        } else {
+            std.json.push_str(mut out, kv.label)
+        }
+        first = false
+    }
+    if field_present(select, has_select, "content_type") {
+        if !first { out.push_byte(',') }
+        out.push_str("\"content_type\":")
+        if kv.content_type.len() == 0 {
+            out.push_str("null")
+        } else {
+            std.json.push_str(mut out, kv.content_type)
+        }
+        first = false
+    }
+    if field_present(select, has_select, "value") {
+        if !first { out.push_byte(',') }
+        out.push_str("\"value\":")
+        if kv.has_value {
+            std.json.push_str(mut out, kv.value)
+        } else {
+            out.push_str("null")
+        }
+        first = false
+    }
+    if field_present(select, has_select, "last_modified") {
+        if !first { out.push_byte(',') }
+        out.push_str("\"last_modified\":")
+        let stamp = std.time.format_rfc3339(std.time.Timestamp { ns: kv.last_modified_ns })
+        std.json.push_str(mut out, stamp)
+        first = false
+    }
+    if field_present(select, has_select, "tags") {
+        if !first { out.push_byte(',') }
+        out.push_str("\"tags\":{")
+        let first_tag = true
+        let sorted = Vec.new()
+        for i in 0..kv.tags.len() {
+            sorted.push(copy_tag(kv.tags[i]))
+        }
+        sort_tags(mut sorted)
+        for i in 0..sorted.len() {
+            if !first_tag { out.push_byte(',') }
+            std.json.push_str(mut out, sorted[i].name)
+            out.push_byte(':')
+            std.json.push_str(mut out, sorted[i].value)
+            first_tag = false
+        }
+        out.push_byte('}')
+        first = false
+    }
+    if field_present(select, has_select, "locked") {
+        if !first { out.push_byte(',') }
+        out.push_str("\"locked\":")
+        if kv.locked { out.push_str("true") } else { out.push_str("false") }
+        first = false
+    }
+    if field_present(select, has_select, "description") {
+        if !first { out.push_byte(',') }
+        out.push_str("\"description\":")
+        if kv.description.len() == 0 {
+            out.push_str("null")
+        } else {
+            std.json.push_str(mut out, kv.description)
+        }
+        first = false
+    }
+    out.push_byte('}')
+}
+
+pub fn sort_tags(mut xs: Vec<Tag>) {
+    let n = xs.len()
+    for i in 1..n {
+        let j = i
+        while j > 0 && tag_cmp(xs[j], xs[j - 1]) is .Less {
+            let left = copy_tag(xs[j - 1])
+            let right = copy_tag(xs[j])
+            xs[j - 1] = right
+            xs[j] = left
+            j -= 1
+        }
+    }
+}
+
+pub fn tag_cmp(a: Tag, b: Tag) -> std.Ordering {
+    std.text.cmp(a.name, b.name)
+}
+
+pub fn render_kv(kv: KeyValue, select: Vec<str>, has_select: bool) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(256)
+    push_kv_json(mut out, kv, select, has_select)
+    out
+}
+
+pub fn render_kv_set(items: Vec<KeyValue>, select: Vec<str>, has_select: bool) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"items\":[")
+    for i in 0..items.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        push_kv_json(mut out, items[i], select, has_select)
+    }
+    out.push_str("]}")
+    out
+}
+
+pub fn render_names(items: Vec<str>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(128)
+    out.push_str("{\"items\":[")
+    for i in 0..items.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        out.push_str("{\"name\":")
+        std.json.push_str(mut out, items[i])
+        out.push_byte('}')
+    }
+    out.push_str("]}")
+    out
+}
+
+pub fn render_problem(err: ApiError) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"type\":")
+    let type_url = if err.status == 404 {
+        "https://azconfig.io/errors/not-found"
+    } else if err.status == 409 {
+        "https://azconfig.io/errors/key-locked"
+    } else if err.status == 412 {
+        "https://azconfig.io/errors/precondition-failed"
+    } else {
+        "https://azconfig.io/errors/invalid-argument"
+    }
+    std.json.push_str(mut out, type_url)
+    out.push_str(",\"title\":")
+    std.json.push_str(mut out, err.title)
+    out.push_str(",\"name\":")
+    std.json.push_str(mut out, err.name)
+    out.push_str(",\"detail\":")
+    std.json.push_str(mut out, err.detail)
+    out.push_str(",\"status\":")
+    out.push_u64(err.status.to_u64())
+    out.push_byte('}')
+    out
+}
+
+pub fn json_bad(request_detail: str) -> ApiError {
+    bad_request(request_detail)
+}
+
+/// Decodes a PUT body into an owned KeyValueInput.
+pub fn parse_input(body: str, path_key: str, query_label: Option<str>, has_query_label: bool) -> KeyValueInput fails { ApiError } {
+    let body_bytes = std.bytes.of_str(body)
+    let root = std.json.Cursor.new(body_bytes)
+    let parsed: Option<KeyValueInput> = try {
+        match std.json.Cursor.kind(root)? {
+            .Object => {
+                let value_opt = std.json.Cursor.opt_str(root, "value")?
+                let content_type = std.json.Cursor.str_or(root, "content_type", "")?
+                let description = std.json.Cursor.str_or(root, "description", "")?
+                let body_label = std.json.Cursor.str_or(root, "label", "")?
+                let label: str = if has_query_label { (query_label ?? "").clone() } else { body_label }
+                let tags_opt = parse_tags(root)?
+                let tags = match tags_opt {
+                    .Some(found) => found,
+                    .None => Vec.new(),
+                }
+                .Some(KeyValueInput {
+                    key: path_key.clone(),
+                    label: label,
+                    value: (value_opt ?? "").clone(),
+                    has_value: value_opt.is_some(),
+                    content_type: content_type,
+                    description: description,
+                    tags: tags,
+                })
+            },
+            _ => .None,
+        }
+    } catch {
+        std.json.Bad { .. } => fail bad_request("The request body is not valid JSON or has an invalid field type."),
+        other => fail other,
+    }
+    match parsed {
+        .Some(input) => input,
+        .None => fail bad_request("The request body must be a JSON object."),
+    }
+}
+
+pub fn parse_tags(root: std.json.Cursor) -> Option<Vec<Tag>> fails { std.json.Bad, ApiError } {
+    let tags = Vec.new()
+    let field_opt = std.json.Cursor.get_field(root, "tags")?
+    match field_opt {
+        .None => return .None,
+        .Some(field) => {
+            match std.json.Cursor.kind(field)? {
+                .Null => return .None,
+                .Object => {},
+                _ => {
+                    fail bad_request("The tags field must be a JSON object of string values.")
+                },
+            }
+            let it = field
+            while true {
+                let next = std.json.Cursor.next_field(mut it)?
+                match next {
+                    .None => break,
+                    .Some(member) => {
+                        let name = std.json.key_str(member.key_raw)?
+                        let value = std.json.Cursor.as_str(member.value)?
+                        tags.push(Tag { name: name, value: value })
+                    },
+                }
+            }
+            return .Some(tags)
+        },
+    }
+}
+
+pub fn parse_body_object(body: str) -> bool fails { ApiError } {
+    // Validate that a request body is a single complete JSON object using std.json.Doc.
+    let maybe = try { std.json.Doc.parse(body)?; true } catch {
+        std.json.Bad { .. } => false,
+    }
+    if !maybe {
+        fail bad_request("The request body is not valid JSON.")
+    }
+    true
+}
+
+pub struct SnapshotRequest {
+    filters: Vec<SnapshotFilter>
+    composition_type: str
+    retention_period: u64
+    tags: Vec<Tag>
+    description: str
+}
+
+pub fn default_retention_period() -> u64 {
+    2592000
+}
+
+pub fn parse_string_array_field(root: std.json.Cursor, name: str) -> Vec<str> fails { std.json.Bad, ApiError } {
+    let out = Vec.new()
+    let field_opt = std.json.Cursor.get_field(root, name)?
+    match field_opt {
+        .None => return out,
+        .Some(field) => {
+            match std.json.Cursor.kind(field)? {
+                .Null => return out,
+                .Array => {},
+                _ => fail bad_request("The field must be an array of strings."),
+            }
+            let it = field
+            while true {
+                let next = std.json.Cursor.next_elem(mut it)?
+                match next {
+                    .None => break,
+                    .Some(elem) => {
+                        out.push(std.json.Cursor.as_str(elem)?)
+                    },
+                }
+            }
+        },
+    }
+    out
+}
+
+pub fn parse_snapshot_request(body: str) -> SnapshotRequest fails { ApiError } {
+    let body_bytes = std.bytes.of_str(body)
+    let root = std.json.Cursor.new(body_bytes)
+    let parsed: Option<SnapshotRequest> = try {
+        match std.json.Cursor.kind(root)? {
+            .Object => {
+                let filters_field = std.json.Cursor.get_field(root, "filters")?
+                let filters = Vec.new()
+                match filters_field {
+                    .None => fail bad_request("The request body must include a filters array."),
+                    .Some(field) => {
+                        match std.json.Cursor.kind(field)? {
+                            .Array => {},
+                            _ => fail bad_request("The filters field must be an array."),
+                        }
+                        let it = field
+                        while true {
+                            let next = std.json.Cursor.next_elem(mut it)?
+                            match next {
+                                .None => break,
+                                .Some(elem) => {
+                                    match std.json.Cursor.kind(elem)? {
+                                        .Object => {},
+                                        _ => fail bad_request("Each snapshot filter must be an object."),
+                                    }
+                                    let key = std.json.Cursor.str_or(elem, "key", "")?
+                                    if key.len() == 0 {
+                                        fail bad_request("Each snapshot filter requires a key.")
+                                    }
+                                    let label_opt = std.json.Cursor.opt_str(elem, "label")?
+                                    let has_label = label_opt.is_some()
+                                    let label_raw = match label_opt {
+                                        .Some(value) => value,
+                                        .None => "",
+                                    }
+                                    let filter_tags = parse_string_array_field(elem, "tags")?
+                                    filters.push(SnapshotFilter {
+                                        key: key,
+                                        label: normalize_label(label_raw),
+                                        has_label: has_label,
+                                        tags: filter_tags,
+                                    })
+                                },
+                            }
+                        }
+                    },
+                }
+                let composition_opt = std.json.Cursor.opt_str(root, "composition_type")?
+                let composition_type = match composition_opt {
+                    .Some(value) => value,
+                    .None => "key_label",
+                }
+                let retention_opt = std.json.Cursor.opt_u64(root, "retention_period")?
+                let retention_period = match retention_opt {
+                    .Some(value) => value,
+                    .None => default_retention_period(),
+                }
+                let tags_opt = parse_tags(root)?
+                let tags = match tags_opt {
+                    .Some(found) => found,
+                    .None => Vec.new(),
+                }
+                let description = std.json.Cursor.str_or(root, "description", "")?
+                .Some(SnapshotRequest {
+                    filters: filters,
+                    composition_type: composition_type,
+                    retention_period: retention_period,
+                    tags: tags,
+                    description: description,
+                })
+            },
+            _ => .None,
+        }
+    } catch {
+        std.json.Bad { .. } => fail bad_request("The request body is not valid JSON or has an invalid field type."),
+        other => fail other,
+    }
+    match parsed {
+        .Some(value) => value,
+        .None => fail bad_request("The request body must be a JSON object."),
+    }
+}
+
+pub fn push_snapshot_filter_json(mut out: std.bytes.Bytes, f: SnapshotFilter) {
+    out.push_byte('{')
+    out.push_str("\"key\":")
+    std.json.push_str(mut out, f.key)
+    out.push_str(",\"label\":")
+    if f.label.len() == 0 {
+        out.push_str("null")
+    } else {
+        std.json.push_str(mut out, f.label)
+    }
+    if f.tags.len() > 0 {
+        out.push_str(",\"tags\":[")
+        for i in 0..f.tags.len() {
+            if i > 0 { out.push_byte(',') }
+            std.json.push_str(mut out, f.tags[i])
+        }
+        out.push_byte(']')
+    }
+    out.push_byte('}')
+}
+
+pub fn push_snapshot_json(mut out: std.bytes.Bytes, snap: Snapshot, select: Vec<str>, has_select: bool) {
+    out.push_byte('{')
+    let first = true
+    if field_present(select, has_select, "etag") {
+        out.push_str("\"etag\":")
+        std.json.push_str(mut out, snap.etag)
+        first = false
+    }
+    if field_present(select, has_select, "name") {
+        if !first { out.push_byte(',') }
+        out.push_str("\"name\":")
+        std.json.push_str(mut out, snap.name)
+        first = false
+    }
+    if field_present(select, has_select, "status") {
+        if !first { out.push_byte(',') }
+        out.push_str("\"status\":")
+        std.json.push_str(mut out, snap.status)
+        first = false
+    }
+    if field_present(select, has_select, "filters") {
+        if !first { out.push_byte(',') }
+        out.push_str("\"filters\":[")
+        for i in 0..snap.filters.len() {
+            if i > 0 { out.push_byte(',') }
+            push_snapshot_filter_json(mut out, snap.filters[i])
+        }
+        out.push_byte(']')
+        first = false
+    }
+    if field_present(select, has_select, "composition_type") {
+        if !first { out.push_byte(',') }
+        out.push_str("\"composition_type\":")
+        std.json.push_str(mut out, snap.composition_type)
+        first = false
+    }
+    if field_present(select, has_select, "created") {
+        if !first { out.push_byte(',') }
+        out.push_str("\"created\":")
+        let stamp = std.time.format_rfc3339(std.time.Timestamp { ns: snap.created_ns })
+        std.json.push_str(mut out, stamp)
+        first = false
+    }
+    if field_present(select, has_select, "expires") {
+        if !first { out.push_byte(',') }
+        out.push_str("\"expires\":")
+        if snap.expires_ns == 0 {
+            out.push_str("null")
+        } else {
+            let stamp = std.time.format_rfc3339(std.time.Timestamp { ns: snap.expires_ns })
+            std.json.push_str(mut out, stamp)
+        }
+        first = false
+    }
+    if field_present(select, has_select, "retention_period") {
+        if !first { out.push_byte(',') }
+        out.push_str("\"retention_period\":")
+        out.push_u64(snap.retention_period)
+        first = false
+    }
+    if field_present(select, has_select, "size") {
+        if !first { out.push_byte(',') }
+        out.push_str("\"size\":")
+        out.push_u64(snap.size)
+        first = false
+    }
+    if field_present(select, has_select, "items_count") {
+        if !first { out.push_byte(',') }
+        out.push_str("\"items_count\":")
+        out.push_u64(snap.items_count)
+        first = false
+    }
+    if field_present(select, has_select, "tags") {
+        if !first { out.push_byte(',') }
+        out.push_str("\"tags\":{")
+        let first_tag = true
+        let sorted = Vec.new()
+        for i in 0..snap.tags.len() {
+            sorted.push(copy_tag(snap.tags[i]))
+        }
+        sort_tags(mut sorted)
+        for i in 0..sorted.len() {
+            if !first_tag { out.push_byte(',') }
+            std.json.push_str(mut out, sorted[i].name)
+            out.push_byte(':')
+            std.json.push_str(mut out, sorted[i].value)
+            first_tag = false
+        }
+        out.push_byte('}')
+        first = false
+    }
+    if field_present(select, has_select, "description") {
+        if !first { out.push_byte(',') }
+        out.push_str("\"description\":")
+        if snap.description.len() == 0 {
+            out.push_str("null")
+        } else {
+            std.json.push_str(mut out, snap.description)
+        }
+        first = false
+    }
+    out.push_byte('}')
+}
+
+pub fn render_snapshot(snap: Snapshot, select: Vec<str>, has_select: bool) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(256)
+    push_snapshot_json(mut out, snap, select, has_select)
+    out
+}
+
+pub fn render_snapshot_set(items: Vec<Snapshot>, select: Vec<str>, has_select: bool) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"items\":[")
+    for i in 0..items.len() {
+        if i > 0 { out.push_byte(',') }
+        push_snapshot_json(mut out, items[i], select, has_select)
+    }
+    out.push_str("]}")
+    out
+}
+
+pub fn render_snapshot_status(body: str) -> str fails { ApiError } {
+    let body_bytes = std.bytes.of_str(body)
+    let root = std.json.Cursor.new(body_bytes)
+    let status: Option<str> = try {
+        match std.json.Cursor.kind(root)? {
+            .Object => .Some(std.json.Cursor.str_or(root, "status", "")?),
+            _ => .None,
+        }
+    } catch {
+        std.json.Bad { .. } => fail bad_request("The request body is not valid JSON."),
+    }
+    match status {
+        .Some(value) => value,
+        .None => fail bad_request("The request body must be a JSON object."),
+    }
+}
+
+pub fn render_operation_details(name: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(96)
+    out.push_str("{\"id\":")
+    std.json.push_str(mut out, name)
+    out.push_str(",\"status\":\"Succeeded\"}")
+    out
+}

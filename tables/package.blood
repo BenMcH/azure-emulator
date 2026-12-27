@@ -1,0 +1,4 @@
+Package {
+    name: "tables"
+    entry: "tables.main"
+}

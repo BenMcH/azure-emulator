@@ -1,0 +1,41 @@
+namespace servicebus
+
+pub fn main() needs { std.sys.Host } {
+    let args = std.os.args()
+    let env_port = match std.sys.Env.var("SERVICEBUS_PORT") {
+        .Some(s) => std.num.parse_u64(s.trim()) ?? 5672u64
+        .None => 5672u64
+    }
+    let arg_port = if args.len() > 0u64 {
+        std.num.parse_u64(args[0].trim()) ?? env_port
+    } else {
+        env_port
+    }
+    let lock_ms = configured_lock_ms()
+    let session_lock_ms = configured_session_lock_ms(lock_ms)
+    let port = arg_port.to_u16()
+    let addr = std.sys.SocketAddr.unspecified(port)
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {}) ?? {
+        std.sys.Stdio.eprintln("servicebus: failed to listen on port $port")
+        return
+    }
+    std.sys.Stdio.eprintln("Azure Service Bus emulator listening on 0.0.0.0:$port")
+    run_server(listener, lock_ms, session_lock_ms)
+    std.sys.Net.close_quiet(listener)
+}
+
+pub fn configured_lock_ms() -> i64 needs { std.sys.Env } {
+    let lock_ms = match std.sys.Env.var("SERVICEBUS_LOCK_MS") {
+        .Some(s) => std.num.parse_i64(s.trim()) ?? 30_000i64
+        .None => 30_000i64
+    }
+    if lock_ms > 0i64 { lock_ms } else { 30_000i64 }
+}
+
+pub fn configured_session_lock_ms(lock_ms: i64) -> i64 needs { std.sys.Env } {
+    let session_lock_ms = match std.sys.Env.var("SERVICEBUS_SESSION_LOCK_MS") {
+        .Some(s) => std.num.parse_i64(s.trim()) ?? lock_ms
+        .None => lock_ms
+    }
+    if session_lock_ms > 0i64 { session_lock_ms } else { lock_ms }
+}

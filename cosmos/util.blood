@@ -1,0 +1,191 @@
+namespace cosmos
+
+pub fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+pub fn ascii_upper_byte(b: u8) -> u8 {
+    if b >= 'a' && b <= 'z' { b - 32 } else { b }
+}
+
+pub fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        out.push_byte(ascii_lower_byte(s.byte(i)))
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+pub fn ascii_upper(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        out.push_byte(ascii_upper_byte(s.byte(i)))
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+pub fn hex_value(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { return .Some(c - '0') }
+    if c >= 'a' && c <= 'f' { return .Some(c - 'a' + 10) }
+    if c >= 'A' && c <= 'F' { return .Some(c - 'A' + 10) }
+    .None
+}
+
+pub fn percent_decode_raw(s: str, plus_space: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '%' && i + 2 < s.len() {
+            let hi = hex_value(s.byte(i + 1))
+            let lo = hex_value(s.byte(i + 2))
+            match (hi, lo) {
+                (.Some(a), .Some(b)) => {
+                    out.push_byte(a * 16 + b)
+                    i += 3
+                    continue
+                },
+                _ => {},
+            }
+        }
+        if plus_space && c == '+' {
+            out.push_byte(' ')
+        } else {
+            out.push_byte(c)
+        }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+pub fn percent_encode_component(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 8)
+    let hex = "0123456789ABCDEF"
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        let safe = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~'
+        if safe {
+            out.push_byte(c)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex.byte((c / 16).to_u64()))
+            out.push_byte(hex.byte((c % 16).to_u64()))
+        }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+pub fn query_find(pairs: Vec<QueryPair>, name: str) -> Option<str> {
+    let i: u64 = 0
+    while i < pairs.len() {
+        if std.text.eq_ignore_ascii_case(pairs[i].name, name) {
+            return .Some(pairs[i].value.clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn query_value(pairs: Vec<QueryPair>, name: str, fallback: str) -> str {
+    match query_find(pairs, name) {
+        .Some(v) => v,
+        .None => fallback.clone(),
+    }
+}
+
+pub fn query_has(pairs: Vec<QueryPair>, name: str) -> bool {
+    query_find(pairs, name).is_some()
+}
+
+pub fn parse_query(raw: str) -> Vec<QueryPair> fails { ApiError } {
+    let out = Vec.new()
+    if raw.len() == 0 {
+        return out
+    }
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= raw.len() {
+        if i == raw.len() || raw.byte(i) == '&' {
+            let pair = raw[start..i]
+            if pair.len() > 0 {
+                let eq = try { pair.find("=")? } catch { std.NotFound {} => std.u64.MAX }
+                let raw_name = if eq == std.u64.MAX { pair } else { pair[0..eq] }
+                let raw_value = if eq == std.u64.MAX { "" } else { pair[eq + 1..pair.len()] }
+                let name = percent_decode_raw(raw_name, true)
+                let value = percent_decode_raw(raw_value, true)
+                out.push(QueryPair { name: name, value: value })
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    out
+}
+
+pub fn pad_digits(mut out: std.bytes.Bytes, value: u64, width: u64) {
+    let digits: u64 = 1
+    let t = value
+    while t >= 10 {
+        digits += 1
+        t /= 10
+    }
+    let zeros = if width > digits { width - digits } else { 0 }
+    let i: u64 = 0
+    while i < zeros {
+        out.push_byte('0')
+        i += 1
+    }
+    out.push_u64(value)
+}
+
+pub fn format_http_date(ns: i64) -> str {
+    let ts = std.time.Timestamp { ns: ns }
+    let dt = std.time.utc(ts)
+    let out = std.bytes.Bytes.with_capacity(32)
+    out.push_str(std.time.weekday_short(std.time.weekday(dt.date)))
+    out.push_str(", ")
+    pad_digits(mut out, dt.date.day.to_u64(), 2)
+    out.push_byte(' ')
+    out.push_str(std.time.month_short(dt.date.month))
+    out.push_byte(' ')
+    pad_digits(mut out, dt.date.year.to_u64(), 4)
+    out.push_byte(' ')
+    pad_digits(mut out, dt.time.hour.to_u64(), 2)
+    out.push_byte(':')
+    pad_digits(mut out, dt.time.minute.to_u64(), 2)
+    out.push_byte(':')
+    pad_digits(mut out, dt.time.second.to_u64(), 2)
+    out.push_str(" GMT")
+    out.to_str() ?? ""
+}
+
+pub fn rfc3339_from_ns(ns: i64) -> str {
+    let ts = std.time.Timestamp { ns: ns }
+    let dt = std.time.utc(ts)
+    let out = std.bytes.Bytes.with_capacity(32)
+    pad_digits(mut out, dt.date.year.to_u64(), 4)
+    out.push_byte('-')
+    pad_digits(mut out, dt.date.month.to_u64(), 2)
+    out.push_byte('-')
+    pad_digits(mut out, dt.date.day.to_u64(), 2)
+    out.push_byte('T')
+    pad_digits(mut out, dt.time.hour.to_u64(), 2)
+    out.push_byte(':')
+    pad_digits(mut out, dt.time.minute.to_u64(), 2)
+    out.push_byte(':')
+    pad_digits(mut out, dt.time.second.to_u64(), 2)
+    out.push_byte('.')
+    pad_digits(mut out, (dt.time.nanosecond.to_u64() / 1000000), 3)
+    out.push_byte('Z')
+    out.to_str() ?? ""
+}
+
+pub fn now_secs(now_ns: i64) -> i64 {
+    now_ns / 1000000000i64
+}

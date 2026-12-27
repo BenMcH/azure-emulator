@@ -1,0 +1,52 @@
+name: Test and publish
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['[0-9]*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  integration:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      packages: write
+    env:
+      IMAGE: ghcr.io/benmch/azure-emulator:${{ github.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v6
+      - name: Install Blood 0.0.25
+        run: |
+          mkdir -p "$RUNNER_TEMP/blood"
+          cd "$RUNNER_TEMP/blood"
+          curl -fsSL --retry 3 https://github.com/anomalyco/blood/releases/download/v0.0.25/blood-0.0.25-linux-x86_64.tar.gz -o blood.tar.gz
+          echo '0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84  blood.tar.gz' | sha256sum -c -
+          tar xzf blood.tar.gz
+          echo "$PWD" >> "$GITHUB_PATH"
+      - name: Build container
+        run: ./packaging/image.sh
+      - name: Python Azure SDK integration tests
+        run: ./packaging/test.sh
+      - name: Cold start and Cosmos throughput
+        run: |
+          .venv/bin/python benchmarks/docker.py | tee benchmark.txt
+          cat benchmark.txt >> "$GITHUB_STEP_SUMMARY"
+      - name: Publish tested image and downloadable archive
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="ghcr.io/benmch/azure-emulator:$GITHUB_REF_NAME"
+          docker tag "$IMAGE" "$version"
+          docker save "$version" | gzip > azure-emulator-linux-amd64.tar.gz
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "Azure Emulator $GITHUB_REF_NAME" --notes-file benchmark.txt azure-emulator-linux-amd64.tar.gz
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$version"

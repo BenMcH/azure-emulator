@@ -1,0 +1,100 @@
+namespace emulator
+
+pub fn bind(mut poll: std.sys.Poller, host: u32, port: u64, token: u64) -> i32 needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    if port == 0 || port > 65535 { fail std.sys.io(.Invalid, "port") }
+    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(host), port.to_u16())
+    let socket = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true })?
+    let ok = try { std.sys.Net.set_nonblocking(socket, true)?
+        true } catch { _ => false, }
+    let fd = std.os.into_raw(move socket)
+    if !ok || !queues.watch_token(mut poll, fd, token, std.sys.Interest.of(.Readable)) {
+        queues.close_fd(fd)
+        fail std.sys.io(.Invalid, "listener")
+    }
+    fd
+}
+
+pub fn serve(mut poll: std.sys.Poller) needs { keyvault.OpenSsl, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let args = std.os.args()
+    let .Some(host) = queues.parse_host(queues.configured_host(args)) else { fail std.sys.io(.Invalid, "QUEUES_HOST") }
+    let qfd = bind(mut poll, host, queues.configured_port(args), queues.LISTENER)?
+    let afd = bind(mut poll, appconfig.configured_host(), appconfig.configured_port(), queues.LISTENER + 1)?
+    let ffd = bind(mut poll, files.configured_host(), files.configured_port(), queues.LISTENER + 2)?
+    let tfd = bind(mut poll, tables.configured_host(), tables.configured_port(), queues.LISTENER + 3)?
+    let bfd = bind(mut poll, blob.configured_host(), blob.configured_port(), queues.LISTENER + 4)?
+    let .Some(sbhost) = queues.parse_host(appconfig.env_or("SERVICEBUS_HOST", "127.0.0.1")) else { fail std.sys.io(.Invalid, "SERVICEBUS_HOST") }
+    let sbport = std.num.parse_u64(appconfig.env_or("SERVICEBUS_PORT", "5672")) ?? 0u64
+    let sbfd = bind(mut poll, sbhost, sbport, queues.LISTENER + 5)?
+    let .Some(khost) = queues.parse_host(appconfig.env_or("KEYVAULT_HOST", "127.0.0.1")) else { fail std.sys.io(.Invalid, "KEYVAULT_HOST") }
+    let kport = std.num.parse_u64(appconfig.env_or("KEYVAULT_PORT", "8443")) ?? 0u64
+    let kfd = bind(mut poll, khost, kport, queues.LISTENER + 6)?
+    let cfd = bind(mut poll, cosmos.configured_host(), cosmos.configured_port(), queues.LISTENER + 7)?
+    let db = cosmos.Server.new()
+    let kv = keyvault.Server.new(appconfig.env_or("KEYVAULT_CERT", "keyvault/.runtime/cert.pem"), appconfig.env_or("KEYVAULT_KEY", "keyvault/.runtime/key.pem"))
+    if kv.ctx == 0 { fail std.sys.io(.Invalid, "Key Vault TLS certificate, key or OpenSSL") }
+    let lock_ms = servicebus.configured_lock_ms()
+    let sb = servicebus.Server.new_with(lock_ms, servicebus.configured_session_lock_ms(lock_ms))
+    let b = blob.Server.new()
+    let t = tables.Server.new()
+    let f = files.Server.new()
+    let q = queues.Server.new()
+    let a = appconfig.Server.new()
+    let ready = Vec.with_capacity(std.sys.POLL_BATCH)
+    loop {
+        let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(20_000_000u64))?
+        for i in 0..ready.len() {
+            let ev = ready[i]
+            if ev.token.raw == queues.LISTENER {
+                queues.accept_all(mut q, mut poll, qfd)
+            } else if ev.token.raw == queues.LISTENER + 1 {
+                appconfig.accept_all(mut a, mut poll, afd)
+            } else if ev.token.raw == queues.LISTENER + 2 {
+                files.accept_all(mut f, mut poll, ffd)
+            } else if ev.token.raw == queues.LISTENER + 3 {
+                tables.accept_all(mut t, mut poll, tfd)
+            } else if ev.token.raw == queues.LISTENER + 4 {
+                blob.accept_all(mut b, mut poll, bfd)
+            } else if ev.token.raw == queues.LISTENER + 5 {
+                servicebus.accept_all(mut sb, mut poll, sbfd)
+            } else if ev.token.raw == queues.LISTENER + 6 {
+                keyvault.accept_all(mut kv, mut poll, kfd)
+            } else if ev.token.raw == queues.LISTENER + 7 {
+                cosmos.accept_all(mut db, mut poll, cfd)
+            } else {
+                let fd = (ev.token.raw - 1).to_i32()
+                if q.conns.contains(fd) {
+                    queues.on_client(mut q, mut poll, fd, ev.writable, ev.hangup || ev.error)
+                } else if f.conns.contains(fd) {
+                    files.on_client(mut f, mut poll, fd, ev.writable, ev.hangup || ev.error)
+                } else if t.conns.contains(fd) {
+                    tables.on_client(mut t, mut poll, fd, ev.writable, ev.hangup || ev.error)
+                } else if b.conns.contains(fd) {
+                    blob.on_client(mut b, mut poll, fd, ev.writable, ev.hangup || ev.error)
+                } else if a.conns.contains(fd) {
+                    appconfig.on_client(mut a, mut poll, fd, ev.writable, ev.hangup || ev.error)
+                } else if kv.conns.contains(fd) {
+                    keyvault.on_client(mut kv, mut poll, fd, ev.writable, ev.hangup || ev.error)
+                } else if db.conns.contains(fd) {
+                    cosmos.on_client(mut db, mut poll, fd, ev.writable, ev.hangup || ev.error)
+                } else {
+                    servicebus.on_client(mut sb, ev.token.raw)
+                }
+            }
+        }
+        servicebus.pump(mut sb, mut poll)
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Net, std.sys.Clock } {
+    try {
+        let poll = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poll) ?? () }
+        provide { keyvault.OpenSsl } { serve(mut poll)? }
+        0
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("azure-emulator: $err")
+            1
+        },
+    }
+}

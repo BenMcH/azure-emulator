@@ -1,0 +1,1718 @@
+namespace cosmos
+
+pub struct QParam {
+    name: str,
+    val: JVal,
+}
+
+pub struct QTok {
+    kind: str,
+    text: str,
+}
+
+pub struct QProj {
+    expr: u64,
+    alias: str,
+    is_star: bool,
+    explicit_alias: bool,
+}
+
+pub struct QOrder {
+    expr: u64,
+    desc: bool,
+}
+
+pub enum QNode {
+    Undefined
+    Null
+    Bool(bool)
+    Num(f64, str)
+    Str(str)
+    Param(str)
+    Root
+    Field { base: u64, name: str }
+    Index { base: u64, idx: u64 }
+    Unary { op: str, expr: u64 }
+    Binary { op: str, left: u64, right: u64 }
+    Between { value: u64, low: u64, high: u64, negated: bool }
+    In { value: u64, items: Vec<u64>, negated: bool }
+    Like { value: u64, pattern: u64, negated: bool }
+    ArrayLit(Vec<u64>)
+    Call { name: str, args: Vec<u64> }
+}
+
+pub struct QueryAst {
+    nodes: Vec<QNode>,
+    projections: Vec<QProj>,
+    where_expr: Option<u64>,
+    orders: Vec<QOrder>,
+    offset: u64,
+    limit: Option<u64>,
+    top: Option<u64>,
+    distinct: bool,
+    is_value: bool,
+}
+
+pub struct QueryPage {
+    docs: Vec<JVal>,
+    continuation: str,
+}
+
+pub struct QAgg {
+    node: u64,
+    val: JVal,
+}
+
+pub struct QRow {
+    doc: JVal,
+    keys: Vec<JVal>,
+    ord: u64,
+}
+
+struct QParser {
+    toks: Vec<QTok>,
+    pos: u64,
+    nodes: Vec<QNode>,
+    alias: str,
+}
+
+fn qerr(message: str) -> ApiError {
+    bad_request("BadRequest", message)
+}
+
+fn is_ws(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\r' || c == '\n'
+}
+
+fn is_digit(c: u8) -> bool {
+    c >= '0' && c <= '9'
+}
+
+fn is_alpha(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+fn is_ident_start(c: u8) -> bool {
+    is_alpha(c) || c == '_' || c == '$'
+}
+
+fn is_ident_char(c: u8) -> bool {
+    is_alpha(c) || is_digit(c) || c == '_' || c == '$'
+}
+
+fn push_utf8(mut out: std.bytes.Bytes, cp: u32) {
+    if cp <= 0x7F {
+        out.push_byte(cp.to_u8())
+    } else if cp <= 0x7FF {
+        out.push_byte((0xC0 | (cp >> 6)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else if cp <= 0xFFFF {
+        out.push_byte((0xE0 | (cp >> 12)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else {
+        out.push_byte((0xF0 | (cp >> 18)).to_u8())
+        out.push_byte((0x80 | ((cp >> 12) & 0x3F)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    }
+}
+
+fn decode_hex4(src: str, pos: u64) -> Option<u32> {
+    if pos + 4 > src.len() { return .None }
+    let v: u32 = 0
+    let i: u64 = 0
+    while i < 4 {
+        let h = hex_value(src.byte(pos + i))
+        match h {
+            .Some(d) => v = v * 16u32 + d.to_u32(),
+            .None => return .None,
+        }
+        i += 1
+    }
+    .Some(v)
+}
+
+fn lex_query(src: str) -> Vec<QTok> fails { ApiError } {
+    let out = Vec.new()
+    let pos: u64 = 0
+    while pos < src.len() {
+        let c = src.byte(pos)
+        if is_ws(c) {
+            pos += 1
+            continue
+        }
+        if c == '-' && pos + 1 < src.len() && src.byte(pos + 1) == '-' {
+            pos += 2
+            while pos < src.len() && src.byte(pos) != '\n' { pos += 1 }
+            continue
+        }
+        if c == '/' && pos + 1 < src.len() && src.byte(pos + 1) == '*' {
+            pos += 2
+            while pos + 1 < src.len() && !(src.byte(pos) == '*' && src.byte(pos + 1) == '/') { pos += 1 }
+            pos += 2
+            continue
+        }
+        if c == '\'' || c == '"' {
+            let quote = c
+            pos += 1
+            let out_s = std.bytes.Bytes.with_capacity(32)
+            let closed = false
+            while pos < src.len() {
+                let b = src.byte(pos)
+                if b == quote {
+                    pos += 1
+                    closed = true
+                    break
+                }
+                if b == '\\' && pos + 1 < src.len() {
+                    pos += 1
+                    let e = src.byte(pos)
+                    if e == 'n' { out_s.push_byte('\n'); pos += 1 }
+                    else if e == 'r' { out_s.push_byte('\r'); pos += 1 }
+                    else if e == 't' { out_s.push_byte('\t'); pos += 1 }
+                    else if e == 'b' { out_s.push_byte(8); pos += 1 }
+                    else if e == 'f' { out_s.push_byte(12); pos += 1 }
+                    else if e == '\\' { out_s.push_byte('\\'); pos += 1 }
+                    else if e == '\'' { out_s.push_byte('\''); pos += 1 }
+                    else if e == '"' { out_s.push_byte('"'); pos += 1 }
+                    else if e == '/' { out_s.push_byte('/'); pos += 1 }
+                    else if e == 'u' {
+                        let cp_opt = decode_hex4(src, pos + 1)
+                        match cp_opt {
+                            .Some(cp) => {
+                                push_utf8(mut out_s, cp)
+                                pos += 5
+                            },
+                            .None => { out_s.push_byte('u'); pos += 1 },
+                        }
+                    } else {
+                        out_s.push_byte(e)
+                        pos += 1
+                    }
+                } else {
+                    out_s.push_byte(b)
+                    pos += 1
+                }
+            }
+            if !closed {
+                fail qerr("The SQL query contains an unterminated string literal.")
+            }
+            out.push(QTok { kind: "str", text: out_s.to_str() ?? "" })
+            continue
+        }
+        if c == '@' {
+            let start = pos
+            pos += 1
+            while pos < src.len() && is_ident_char(src.byte(pos)) { pos += 1 }
+            out.push(QTok { kind: "param", text: src[start..pos].clone() })
+            continue
+        }
+        if is_digit(c) || (c == '.' && pos + 1 < src.len() && is_digit(src.byte(pos + 1))) {
+            let start = pos
+            let saw_dot = false
+            while pos < src.len() {
+                let b = src.byte(pos)
+                if is_digit(b) { pos += 1 }
+                else if b == '.' && !saw_dot {
+                    saw_dot = true
+                    pos += 1
+                } else { break }
+            }
+            if pos < src.len() && (src.byte(pos) == 'e' || src.byte(pos) == 'E') {
+                pos += 1
+                if pos < src.len() && (src.byte(pos) == '+' || src.byte(pos) == '-') { pos += 1 }
+                while pos < src.len() && is_digit(src.byte(pos)) { pos += 1 }
+            }
+            out.push(QTok { kind: "num", text: src[start..pos].clone() })
+            continue
+        }
+        if is_ident_start(c) {
+            let start = pos
+            pos += 1
+            while pos < src.len() && is_ident_char(src.byte(pos)) { pos += 1 }
+            out.push(QTok { kind: "ident", text: src[start..pos].clone() })
+            continue
+        }
+        if pos + 1 < src.len() {
+            let n = src.byte(pos + 1)
+            if (c == '!' && n == '=') || (c == '<' && (n == '=' || n == '>')) || (c == '>' && n == '=') || (c == '&' && n == '&') || (c == '|' && n == '|') {
+                out.push(QTok { kind: "op", text: src[pos..pos + 2].clone() })
+                pos += 2
+                continue
+            }
+        }
+        let one = src[pos..pos + 1].clone()
+        out.push(QTok { kind: "op", text: one })
+        pos += 1
+    }
+    out.push(QTok { kind: "eof", text: "" })
+    out
+}
+
+fn tok(qp: QParser) -> QTok {
+    if qp.pos < qp.toks.len() {
+        let t = qp.toks[qp.pos]
+        QTok { kind: t.kind.clone(), text: t.text.clone() }
+    } else {
+        QTok { kind: "eof".clone(), text: "".clone() }
+    }
+}
+
+fn tok_at(qp: QParser, off: u64) -> QTok {
+    let idx = qp.pos + off
+    if idx < qp.toks.len() {
+        let t = qp.toks[idx]
+        QTok { kind: t.kind.clone(), text: t.text.clone() }
+    } else {
+        QTok { kind: "eof".clone(), text: "".clone() }
+    }
+}
+
+fn advance(mut qp: QParser) {
+    if qp.pos < qp.toks.len() { qp.pos += 1 }
+}
+
+fn is_kw(t: QTok, word: str) -> bool {
+    t.kind == "ident" && std.text.eq_ignore_ascii_case(t.text, word)
+}
+
+fn match_kw(mut qp: QParser, word: str) -> bool {
+    let t = tok(qp)
+    if is_kw(t, word) {
+        advance(mut qp)
+        true
+    } else {
+        false
+    }
+}
+
+fn expect_kw(mut qp: QParser, word: str) fails { ApiError } {
+    if !match_kw(mut qp, word) {
+        fail qerr("Expected '${word}' in the SQL query.")
+    }
+}
+
+fn is_op(t: QTok, text: str) -> bool {
+    t.kind == "op" && t.text == text
+}
+
+fn match_op(mut qp: QParser, text: str) -> bool {
+    let t = tok(qp)
+    if is_op(t, text) {
+        advance(mut qp)
+        true
+    } else {
+        false
+    }
+}
+
+fn expect_op(mut qp: QParser, text: str) fails { ApiError } {
+    if !match_op(mut qp, text) {
+        fail qerr("Expected '${text}' in the SQL query.")
+    }
+}
+
+fn push_node(mut qp: QParser, move node: QNode) -> u64 {
+    let idx = qp.nodes.len()
+    qp.nodes.push(node)
+    idx
+}
+
+fn parse_expr(mut qp: QParser) -> u64 fails { ApiError } {
+    parse_or(mut qp)?
+}
+
+fn parse_or(mut qp: QParser) -> u64 fails { ApiError } {
+    let left = parse_and(mut qp)?
+    let more = true
+    while more {
+        if match_kw(mut qp, "or") || match_op(mut qp, "||") {
+            let right = parse_and(mut qp)?
+            left = push_node(mut qp, QNode.Binary { op: "or".clone(), left: left, right: right })
+        } else {
+            more = false
+        }
+    }
+    left
+}
+
+fn parse_and(mut qp: QParser) -> u64 fails { ApiError } {
+    let left = parse_not(mut qp)?
+    let more = true
+    while more {
+        if match_kw(mut qp, "and") || match_op(mut qp, "&&") {
+            let right = parse_not(mut qp)?
+            left = push_node(mut qp, QNode.Binary { op: "and".clone(), left: left, right: right })
+        } else {
+            more = false
+        }
+    }
+    left
+}
+
+fn parse_not(mut qp: QParser) -> u64 fails { ApiError } {
+    if match_kw(mut qp, "not") {
+        let inner = parse_not(mut qp)?
+        return push_node(mut qp, QNode.Unary { op: "not".clone(), expr: inner })
+    }
+    parse_comparison(mut qp)?
+}
+
+fn parse_comparison(mut qp: QParser) -> u64 fails { ApiError } {
+    let left = parse_additive(mut qp)?
+    let t = tok(qp)
+    if is_op(t, "=") {
+        advance(mut qp)
+        let right = parse_additive(mut qp)?
+        return push_node(mut qp, QNode.Binary { op: "=".clone(), left: left, right: right })
+    }
+    if is_op(t, "!=") || is_op(t, "<>") {
+        advance(mut qp)
+        let right = parse_additive(mut qp)?
+        return push_node(mut qp, QNode.Binary { op: "!=".clone(), left: left, right: right })
+    }
+    if is_op(t, "<") || is_op(t, "<=") || is_op(t, ">") || is_op(t, ">=") {
+        let op = t.text.clone()
+        advance(mut qp)
+        let right = parse_additive(mut qp)?
+        return push_node(mut qp, QNode.Binary { op: op, left: left, right: right })
+    }
+    let negated = false
+    if is_kw(t, "not") {
+        let nxt = tok_at(qp, 1)
+        if is_kw(nxt, "in") || is_kw(nxt, "between") || is_kw(nxt, "like") {
+            advance(mut qp)
+            negated = true
+        }
+    }
+    let t2 = tok(qp)
+    if is_kw(t2, "in") {
+        advance(mut qp)
+        expect_op(mut qp, "(")?
+        let items = Vec.new()
+        if !match_op(mut qp, ")") {
+            let more = true
+            while more {
+                let item = parse_additive(mut qp)?
+                items.push(item)
+                if match_op(mut qp, ",") {
+                    // keep going
+                } else {
+                    expect_op(mut qp, ")")?
+                    more = false
+                }
+            }
+        }
+        return push_node(mut qp, QNode.In { value: left, items: items, negated: negated })
+    }
+    if is_kw(t2, "between") {
+        advance(mut qp)
+        let low = parse_additive(mut qp)?
+        if !match_kw(mut qp, "and") {
+            fail qerr("BETWEEN requires AND in the SQL query.")
+        }
+        let high = parse_additive(mut qp)?
+        return push_node(mut qp, QNode.Between { value: left, low: low, high: high, negated: negated })
+    }
+    if is_kw(t2, "like") {
+        advance(mut qp)
+        let pattern = parse_additive(mut qp)?
+        return push_node(mut qp, QNode.Like { value: left, pattern: pattern, negated: negated })
+    }
+    if negated {
+        fail qerr("Expected IN, BETWEEN or LIKE after NOT.")
+    }
+    left
+}
+
+fn parse_additive(mut qp: QParser) -> u64 fails { ApiError } {
+    let left = parse_multiplicative(mut qp)?
+    let more = true
+    while more {
+        let t = tok(qp)
+        if is_op(t, "+") || is_op(t, "-") {
+            let op = t.text.clone()
+            advance(mut qp)
+            let right = parse_multiplicative(mut qp)?
+            left = push_node(mut qp, QNode.Binary { op: op, left: left, right: right })
+        } else {
+            more = false
+        }
+    }
+    left
+}
+
+fn parse_multiplicative(mut qp: QParser) -> u64 fails { ApiError } {
+    let left = parse_unary(mut qp)?
+    let more = true
+    while more {
+        let t = tok(qp)
+        if is_op(t, "*") || is_op(t, "/") || is_op(t, "%") {
+            let op = t.text.clone()
+            advance(mut qp)
+            let right = parse_unary(mut qp)?
+            left = push_node(mut qp, QNode.Binary { op: op, left: left, right: right })
+        } else {
+            more = false
+        }
+    }
+    left
+}
+
+fn parse_unary(mut qp: QParser) -> u64 fails { ApiError } {
+    let t = tok(qp)
+    if is_op(t, "-") {
+        advance(mut qp)
+        let inner = parse_unary(mut qp)?
+        return push_node(mut qp, QNode.Unary { op: "-".clone(), expr: inner })
+    }
+    if is_op(t, "+") {
+        advance(mut qp)
+        return parse_unary(mut qp)?
+    }
+    if is_kw(t, "not") {
+        advance(mut qp)
+        let inner = parse_unary(mut qp)?
+        return push_node(mut qp, QNode.Unary { op: "not".clone(), expr: inner })
+    }
+    parse_postfix(mut qp)?
+}
+
+fn parse_postfix(mut qp: QParser) -> u64 fails { ApiError } {
+    let base = parse_primary(mut qp)?
+    let more = true
+    while more {
+        if match_op(mut qp, ".") {
+            let t = tok(qp)
+            if t.kind != "ident" {
+                fail qerr("Expected a property name after '.' in the SQL query.")
+            }
+            advance(mut qp)
+            base = push_node(mut qp, QNode.Field { base: base, name: t.text.clone() })
+        } else if match_op(mut qp, "[") {
+            let t = tok(qp)
+            if t.kind == "str" {
+                advance(mut qp)
+                expect_op(mut qp, "]")?
+                base = push_node(mut qp, QNode.Field { base: base, name: t.text.clone() })
+            } else {
+                let idx_node = parse_expr(mut qp)?
+                expect_op(mut qp, "]")?
+                let idx_const = const_index(qp, idx_node)
+                base = push_node(mut qp, QNode.Index { base: base, idx: idx_const })
+            }
+        } else {
+            more = false
+        }
+    }
+    base
+}
+
+fn const_index(qp: QParser, node: u64) -> u64 {
+    let n = qp.nodes[node]
+    match n {
+        .Num(f, _raw) => if f < 0.0 { 0 } else { f.to_u64() },
+        _ => 0,
+    }
+}
+
+fn parse_primary(mut qp: QParser) -> u64 fails { ApiError } {
+    let t = tok(qp)
+    if t.kind == "str" {
+        advance(mut qp)
+        return push_node(mut qp, QNode.Str(t.text.clone()))
+    }
+    if t.kind == "num" {
+        advance(mut qp)
+        let raw = t.text.clone()
+        let norm = if raw.starts_with(".") { "0${raw}" } else if raw.starts_with("-.") { "-0${raw[1..raw.len()]}" } else { raw.clone() }
+        let val: f64 = try { std.num.parse_f64(norm)? } catch { _ => 0.0 }
+        return push_node(mut qp, QNode.Num(val, raw))
+    }
+    if t.kind == "param" {
+        advance(mut qp)
+        return push_node(mut qp, QNode.Param(t.text.clone()))
+    }
+    if is_op(t, "(") {
+        advance(mut qp)
+        let inner = parse_expr(mut qp)?
+        expect_op(mut qp, ")")?
+        return inner
+    }
+    if is_op(t, "[") {
+        advance(mut qp)
+        let items = Vec.new()
+        if !match_op(mut qp, "]") {
+            let more = true
+            while more {
+                let item = parse_expr(mut qp)?
+                items.push(item)
+                if match_op(mut qp, ",") {
+                    // next element
+                } else {
+                    expect_op(mut qp, "]")?
+                    more = false
+                }
+            }
+        }
+        return push_node(mut qp, QNode.ArrayLit(items))
+    }
+    if is_op(t, "*") {
+        advance(mut qp)
+        return push_node(mut qp, QNode.Num(1.0, "1".clone()))
+    }
+    if t.kind == "ident" {
+        let low = ascii_lower(t.text)
+        if low == "true" {
+            advance(mut qp)
+            return push_node(mut qp, QNode.Bool(true))
+        }
+        if low == "false" {
+            advance(mut qp)
+            return push_node(mut qp, QNode.Bool(false))
+        }
+        if low == "null" {
+            advance(mut qp)
+            return push_node(mut qp, QNode.Null)
+        }
+        advance(mut qp)
+        if is_op(tok(qp), "(") {
+            advance(mut qp)
+            let args = Vec.new()
+            if !match_op(mut qp, ")") {
+                let more = true
+                while more {
+                    let arg = parse_expr(mut qp)?
+                    args.push(arg)
+                    if match_op(mut qp, ",") {
+                        // next
+                    } else {
+                        expect_op(mut qp, ")")?
+                        more = false
+                    }
+                }
+            }
+            return push_node(mut qp, QNode.Call { name: compact_fn_name(low), args: args })
+        }
+        if qp.alias.len() > 0 && t.text == qp.alias {
+            return push_node(mut qp, QNode.Root)
+        }
+        let root = push_node(mut qp, QNode.Root)
+        return push_node(mut qp, QNode.Field { base: root, name: t.text.clone() })
+    }
+    fail qerr("The SQL query contains an unexpected token '${t.text}'.")
+}
+
+fn find_alias(toks: Vec<QTok>) -> str {
+    let i: u64 = 0
+    while i < toks.len() {
+        let t = toks[i]
+        if t.kind == "ident" && std.text.eq_ignore_ascii_case(t.text, "from") && i + 1 < toks.len() {
+            let n1 = toks[i + 1]
+            if n1.kind == "ident" {
+                if i + 2 < toks.len() {
+                    let n2 = toks[i + 2]
+                    if n2.kind == "ident" {
+                        let low = ascii_lower(n2.text)
+                        if low != "where" && low != "order" && low != "offset" && low != "limit" && low != "group" {
+                            return n2.text.clone()
+                        }
+                    }
+                }
+                return n1.text.clone()
+            }
+        }
+        i += 1
+    }
+    ""
+}
+
+fn default_alias(qp: QParser, expr: u64, idx: u64, alias_var: str) -> str {
+    let n = qp.nodes[expr]
+    match n {
+        .Field { base: _base, name } => name.clone(),
+        .Root => if alias_var.len() > 0 { alias_var.clone() } else { "root".clone() },
+        _ => {
+            let b = std.bytes.Bytes.with_capacity(8)
+            b.push_str("$")
+            b.push_str(std.text.show(idx + 1))
+            b.to_str() ?? "$1"
+        },
+    }
+}
+
+fn parse_projections(mut qp: QParser) -> Vec<QProj> fails { ApiError } {
+    let out = Vec.new()
+    if match_op(mut qp, "*") {
+        out.push(QProj { expr: 0, alias: "*".clone(), is_star: true, explicit_alias: false })
+        return out
+    }
+    let more = true
+    while more {
+        let expr = parse_expr(mut qp)?
+        let explicit = false
+        let alias = "".clone()
+        if match_kw(mut qp, "as") {
+            let t = tok(qp)
+            if t.kind != "ident" && t.kind != "str" {
+                fail qerr("Expected an alias after AS in the SQL query.")
+            }
+            advance(mut qp)
+            alias = t.text.clone()
+            explicit = true
+        }
+        let final_alias = if explicit { alias } else { default_alias(qp, expr, out.len(), qp.alias) }
+        out.push(QProj { expr: expr, alias: final_alias, is_star: false, explicit_alias: explicit })
+        if match_op(mut qp, ",") {
+            if match_op(mut qp, "*") {
+                out.push(QProj { expr: 0, alias: "*".clone(), is_star: true, explicit_alias: false })
+            }
+        } else {
+            more = false
+        }
+    }
+    out
+}
+
+pub fn parse_query_sql(src: str) -> QueryAst fails { ApiError } {
+    let toks = lex_query(src)?
+    let alias = find_alias(toks)
+    let qp = QParser { toks: toks, pos: 0, nodes: Vec.new(), alias: alias }
+    expect_kw(mut qp, "select")?
+    let distinct = match_kw(mut qp, "distinct")
+    let top: Option<u64> = if match_kw(mut qp, "top") {
+        let t = tok(qp)
+        if t.kind != "num" {
+            fail qerr("TOP requires a numeric literal in the SQL query.")
+        }
+        advance(mut qp)
+        let n: u64 = try { std.num.parse_u64(t.text)? } catch { _ => fail qerr("TOP requires an integer literal.") }
+        .Some(n)
+    } else { .None }
+    let is_value = match_kw(mut qp, "value")
+    let projections = parse_projections(mut qp)?
+    if match_kw(mut qp, "from") {
+        let t = tok(qp)
+        if t.kind == "ident" {
+            advance(mut qp)
+            if qp.alias != t.text {
+                let nt = tok(qp)
+                if nt.kind == "ident" {
+                    let low = ascii_lower(nt.text)
+                    if low != "where" && low != "order" && low != "offset" && low != "limit" && low != "group" {
+                        // FROM root alias form; consume the explicit alias.
+                        advance(mut qp)
+                    }
+                }
+            }
+        } else {
+            fail qerr("Expected a collection name after FROM in the SQL query.")
+        }
+    }
+    let where_expr: Option<u64> = if match_kw(mut qp, "where") {
+        .Some(parse_expr(mut qp)?)
+    } else { .None }
+    let orders = Vec.new()
+    if match_kw(mut qp, "order") {
+        expect_kw(mut qp, "by")?
+        let more = true
+        while more {
+            let expr = parse_expr(mut qp)?
+            let desc = if match_kw(mut qp, "desc") {
+                true
+            } else {
+                let _ = match_kw(mut qp, "asc")
+                false
+            }
+            orders.push(QOrder { expr: expr, desc: desc })
+            if match_op(mut qp, ",") {
+                // next key
+            } else {
+                more = false
+            }
+        }
+    }
+    let offset: u64 = 0
+    let limit: Option<u64> = .None
+    if match_kw(mut qp, "offset") {
+        let t = tok(qp)
+        if t.kind != "num" {
+            fail qerr("OFFSET requires a numeric literal.")
+        }
+        advance(mut qp)
+        offset = try { std.num.parse_u64(t.text)? } catch { _ => fail qerr("OFFSET requires an integer literal.") }
+        if match_kw(mut qp, "limit") {
+            let lt = tok(qp)
+            if lt.kind != "num" {
+                fail qerr("LIMIT requires a numeric literal.")
+            }
+            advance(mut qp)
+            limit = .Some(try { std.num.parse_u64(lt.text)? } catch { _ => fail qerr("LIMIT requires an integer literal.") })
+        }
+    } else if match_kw(mut qp, "limit") {
+        let lt = tok(qp)
+        if lt.kind != "num" {
+            fail qerr("LIMIT requires a numeric literal.")
+        }
+        advance(mut qp)
+        limit = .Some(try { std.num.parse_u64(lt.text)? } catch { _ => fail qerr("LIMIT requires an integer literal.") })
+    }
+    if tok(qp).kind != "eof" {
+        fail qerr("The SQL query has unexpected trailing input near '${tok(qp).text}'.")
+    }
+    QueryAst {
+        nodes: qp.nodes,
+        projections: projections,
+        where_expr: where_expr,
+        orders: orders,
+        offset: offset,
+        limit: limit,
+        top: top,
+        distinct: distinct,
+        is_value: is_value,
+    }
+}
+
+fn param_get(params: Vec<QParam>, name: str) -> JVal {
+    let i: u64 = 0
+    while i < params.len() {
+        if std.text.eq_ignore_ascii_case(params[i].name, name) {
+            return jv_clone(params[i].val)
+        }
+        i += 1
+    }
+    JVal.Undefined
+}
+
+fn agg_find(aggs: Vec<QAgg>, node: u64) -> Option<JVal> {
+    let i: u64 = 0
+    while i < aggs.len() {
+        if aggs[i].node == node {
+            return .Some(jv_clone(aggs[i].val))
+        }
+        i += 1
+    }
+    .None
+}
+
+fn compact_fn_name(name: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(name.len())
+    let i: u64 = 0
+    while i < name.len() {
+        let c = name.byte(i)
+        if c != '_' {
+            out.push_byte(c)
+        }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+fn is_aggregate_name(name: str) -> bool {
+    name == "count" || name == "sum" || name == "min" || name == "max" || name == "avg"
+}
+
+fn jv_to_num(v: JVal) -> Option<f64> {
+    match v {
+        .Num(n) => jv_num_f64(n),
+        _ => .None,
+    }
+}
+
+fn str_of_primitive(v: JVal) -> Option<str> {
+    match v {
+        .Str(s) => .Some(s.clone()),
+        .Num(n) => .Some(n.clone()),
+        .Bool(b) => .Some(if b { "true".clone() } else { "false".clone() }),
+        .Null => .Some("null".clone()),
+        _ => .None,
+    }
+}
+
+fn like_match(s: str, pat: str) -> bool {
+    let si: u64 = 0
+    let pi: u64 = 0
+    let star_p: u64 = std.u64.MAX
+    let star_s: u64 = 0
+    while si < s.len() {
+        if pi < pat.len() && (pat.byte(pi) == '_' || pat.byte(pi) == s.byte(si)) {
+            si += 1
+            pi += 1
+        } else if pi < pat.len() && pat.byte(pi) == '%' {
+            star_p = pi
+            star_s = si
+            pi += 1
+        } else if star_p != std.u64.MAX {
+            pi = star_p + 1
+            star_s += 1
+            si = star_s
+        } else {
+            return false
+        }
+    }
+    while pi < pat.len() && pat.byte(pi) == '%' { pi += 1 }
+    pi == pat.len()
+}
+
+fn eval_call(q: QueryAst, name: str, args: Vec<u64>, doc: JVal, params: Vec<QParam>, aggs: Vec<QAgg>) -> JVal {
+    let vals = Vec.with_capacity(args.len())
+    for a in args {
+        vals.push(eval_node(q, a, doc, params, aggs))
+    }
+    if name == "arraylength" && vals.len() >= 1 {
+        match jv_len(vals[0]) {
+            .Some(n) => return JVal.Num(std.text.show(n)),
+            .None => return JVal.Undefined,
+        }
+    }
+    if name == "arraycontains" && vals.len() >= 2 {
+        match vals[0] {
+            .Arr(items) => {
+                let i: u64 = 0
+                while i < items.len() {
+                    if jv_equal(jv_clone(items[i]), jv_clone(vals[1])) { return JVal.Bool(true) }
+                    i += 1
+                }
+                return JVal.Bool(false)
+            },
+            _ => return JVal.Bool(false),
+        }
+    }
+    if name == "arrayconcat" && vals.len() >= 2 {
+        match (vals[0], vals[1]) {
+            (.Arr(a1), .Arr(a2)) => {
+                let out = Vec.with_capacity(a1.len() + a2.len())
+                for x in a1 { out.push(jv_clone(x)) }
+                for x in a2 { out.push(jv_clone(x)) }
+                return JVal.Arr(out)
+            },
+            _ => return JVal.Undefined,
+        }
+    }
+    if name == "arrayslice" && vals.len() >= 2 {
+        let start = jv_num_i64(vals[1]) ?? 0
+        let length = if vals.len() >= 3 { jv_num_i64(vals[2]) ?? 0 } else { 0 }
+        match vals[0] {
+            .Arr(items) => {
+                let total = items.len().to_i64()
+                let s0 = if start < 0 { total + start } else { start }
+                let s = if s0 < 0 { 0 } else if s0 > total { total } else { s0 }
+                let end0 = if vals.len() >= 3 { s + length } else { total }
+                let e = if end0 < s { s } else if end0 > total { total } else { end0 }
+                let out = Vec.new()
+                let i = s.to_u64()
+                while i < e.to_u64() {
+                    out.push(jv_clone(items[i]))
+                    i += 1
+                }
+                return JVal.Arr(out)
+            },
+            _ => return JVal.Undefined,
+        }
+    }
+    if (name == "contains" || name == "startswith" || name == "endswith") && vals.len() >= 2 {
+        let a = str_of_primitive(vals[0])
+        let b = str_of_primitive(vals[1])
+        match (a, b) {
+            (.Some(x), .Some(y)) => {
+                if name == "contains" { return JVal.Bool(x.contains(y)) }
+                if name == "startswith" { return JVal.Bool(x.starts_with(y)) }
+                return JVal.Bool(x.ends_with(y))
+            },
+            _ => return JVal.Bool(false),
+        }
+    }
+    if (name == "upper" || name == "lower" || name == "trim" || name == "ltrim" || name == "rtrim" || name == "length" || name == "reverse") && vals.len() >= 1 {
+        let a = str_of_primitive(vals[0])
+        match a {
+            .Some(x) => {
+                if name == "upper" { return JVal.Str(ascii_upper(x)) }
+                if name == "lower" { return JVal.Str(ascii_lower(x)) }
+                if name == "trim" { return JVal.Str(x.trim().clone()) }
+                if name == "ltrim" {
+                    let i: u64 = 0
+                    while i < x.len() && (x.byte(i) == ' ' || x.byte(i) == '\t') { i += 1 }
+                    return JVal.Str(x[i..x.len()].clone())
+                }
+                if name == "rtrim" {
+                    let i: u64 = x.len()
+                    while i > 0 && (x.byte(i - 1) == ' ' || x.byte(i - 1) == '\t') { i -= 1 }
+                    return JVal.Str(x[0..i].clone())
+                }
+                if name == "length" {
+                    if x.len() <= std.u64.MAX {
+                        return JVal.Num(std.text.show(x.len()))
+                    }
+                    return JVal.Undefined
+                }
+                if name == "reverse" {
+                    let out = std.bytes.Bytes.with_capacity(x.len())
+                    let i = x.len()
+                    while i > 0 {
+                        i -= 1
+                        out.push_byte(x.byte(i))
+                    }
+                    return JVal.Str(out.to_str() ?? "")
+                }
+            },
+            .None => {
+                if name == "length" {
+                    match jv_len(vals[0]) {
+                        .Some(n) => return JVal.Num(std.text.show(n)),
+                        .None => return JVal.Undefined,
+                    }
+                }
+                return JVal.Undefined
+            },
+        }
+    }
+    if name == "concat" && vals.len() >= 2 {
+        let a = str_of_primitive(vals[0])
+        let b = str_of_primitive(vals[1])
+        match (a, b) {
+            (.Some(x), .Some(y)) => return JVal.Str("${x}${y}"),
+            _ => return JVal.Undefined,
+        }
+    }
+    if name == "indexof" && vals.len() >= 2 {
+        let x = str_of_primitive(vals[0])
+        let y = str_of_primitive(vals[1])
+        match (x, y) {
+            (.Some(a), .Some(b)) => {
+                let found: Option<u64> = try { .Some(a.find(b)?) } catch { _ => .None }
+                match found {
+                    .Some(i) => return JVal.Num(std.text.show(i)),
+                    .None => return JVal.Num("-1".clone()),
+                }
+            },
+            _ => return JVal.Undefined,
+        }
+    }
+    if (name == "left" || name == "right") && vals.len() >= 2 {
+        let x = str_of_primitive(vals[0])
+        let n = jv_num_i64(vals[1]) ?? 0
+        match x {
+            .Some(s) => {
+                let len = s.len().to_i64()
+                let k = if n < 0 { 0 } else if n > len { len } else { n }
+                if name == "left" {
+                    return JVal.Str(s[0..k.to_u64()].clone())
+                }
+                return JVal.Str(s[(len - k).to_u64()..s.len()].clone())
+            },
+            .None => return JVal.Undefined,
+        }
+    }
+    if name == "substring" && vals.len() >= 2 {
+        let x = str_of_primitive(vals[0])
+        let start = jv_num_i64(vals[1]) ?? 0
+        let length = if vals.len() >= 3 { jv_num_i64(vals[2]) ?? 0 } else { 1000000 }
+        match x {
+            .Some(s) => {
+                let len = s.len().to_i64()
+                let st0 = if start < 0 { len + start } else { start }
+                let st = if st0 < 0 { 0 } else if st0 > len { len } else { st0 }
+                let ln = if length < 0 { 0 } else { length }
+                let en0 = st + ln
+                let en = if en0 > len { len } else { en0 }
+                return JVal.Str(s[st.to_u64()..en.to_u64()].clone())
+            },
+            .None => return JVal.Undefined,
+        }
+    }
+    if name == "replace" && vals.len() >= 3 {
+        let x = str_of_primitive(vals[0])
+        let a = str_of_primitive(vals[1])
+        let b = str_of_primitive(vals[2])
+        match (x, a, b) {
+            (.Some(s), .Some(old), .Some(news)) => return JVal.Str(s.replace(old, news)),
+            _ => return JVal.Undefined,
+        }
+    }
+    if (name == "tostring" || name == "str") && vals.len() >= 1 {
+        match str_of_primitive(vals[0]) {
+            .Some(s) => return JVal.Str(s),
+            .None => return JVal.Undefined,
+        }
+    }
+    if (name == "tonumber" || name == "num") && vals.len() >= 1 {
+        match vals[0] {
+            .Num(n) => return JVal.Num(n.clone()),
+            .Str(s) => {
+                let f: Option<f64> = jv_num_f64(s)
+                match f {
+                    .Some(v) => return JVal.Num(format_num_f64(v)),
+                    .None => return JVal.Undefined,
+                }
+            },
+            .Bool(b) => return JVal.Num(if b { "1".clone() } else { "0".clone() }),
+            _ => return JVal.Undefined,
+        }
+    }
+    if (name == "tobool" || name == "bool") && vals.len() >= 1 {
+        match vals[0] {
+            .Bool(b) => return JVal.Bool(b),
+            .Num(_) => return JVal.Bool(true_truthy_num(vals[0])),
+            .Str(s) => return JVal.Bool(s.len() > 0),
+            _ => return JVal.Bool(false),
+        }
+    }
+    if name == "isnull" && vals.len() >= 1 {
+        match vals[0] {
+            .Null => return JVal.Bool(true),
+            .Undefined => return JVal.Bool(true),
+            _ => return JVal.Bool(false),
+        }
+    }
+    if name == "isdefined" && vals.len() >= 1 {
+        match vals[0] {
+            .Undefined => return JVal.Bool(false),
+            _ => return JVal.Bool(true),
+        }
+    }
+    if (name == "isarray" || name == "isobject" || name == "isstring" || name == "isnumber" || name == "isbool" || name == "isprimitive") && vals.len() >= 1 {
+        if name == "isarray" { return JVal.Bool(vals[0] is .Arr(_)) }
+        if name == "isobject" { return JVal.Bool(vals[0] is .Obj(_)) }
+        if name == "isstring" { return JVal.Bool(vals[0] is .Str(_)) }
+        if name == "isnumber" { return JVal.Bool(vals[0] is .Num(_)) }
+        if name == "isbool" { return JVal.Bool(vals[0] is .Bool(_)) }
+        return JVal.Bool(vals[0] is .Str(_) || vals[0] is .Num(_) || vals[0] is .Bool(_) || vals[0] is .Null)
+    }
+    if (name == "abs" || name == "ceil" || name == "floor" || name == "round" || name == "trunc" || name == "sqrt") && vals.len() >= 1 {
+        let x = jv_to_num(vals[0])
+        match x {
+            .Some(v) => {
+                if name == "abs" { return JVal.Num(format_num_f64(if v < 0.0 { -v } else { v })) }
+                if name == "floor" { return JVal.Num(format_num_f64(floor_f64(v))) }
+                if name == "ceil" { return JVal.Num(format_num_f64(ceil_f64(v))) }
+                if name == "round" { return JVal.Num(format_num_f64(floor_f64(v + 0.5))) }
+                if name == "trunc" { return JVal.Num(format_num_f64(v.to_i64().to_f64())) }
+                if v < 0.0 { return JVal.Undefined }
+                return JVal.Num(format_num_f64(sqrt_f64(v)))
+            },
+            .None => return JVal.Undefined,
+        }
+    }
+    if name == "power" && vals.len() >= 2 {
+        let a = jv_to_num(vals[0])
+        let b = jv_to_num(vals[1])
+        match (a, b) {
+            (.Some(x), .Some(y)) => return JVal.Num(format_num_f64(pow_f64(x, y.to_i64()))),
+            _ => return JVal.Undefined,
+        }
+    }
+    if name == "iif" && vals.len() >= 3 {
+        if jv_truthy(jv_clone(vals[0])) { return jv_clone(vals[1]) }
+        return jv_clone(vals[2])
+    }
+    if name == "coalesce" {
+        let i: u64 = 0
+        while i < vals.len() {
+            match vals[i] {
+                .Undefined => {},
+                .Null => {},
+                _ => return jv_clone(vals[i]),
+            }
+            i += 1
+        }
+        return JVal.Undefined
+    }
+    if name == "stringequals" && vals.len() >= 2 {
+        let x = str_of_primitive(vals[0])
+        let y = str_of_primitive(vals[1])
+        match (x, y) {
+            (.Some(a), .Some(b)) => return JVal.Bool(a == b),
+            _ => return JVal.Bool(false),
+        }
+    }
+    if name == "like" && vals.len() >= 2 {
+        let x = str_of_primitive(vals[0])
+        let pat = str_of_primitive(vals[1])
+        match (x, pat) {
+            (.Some(a), .Some(b)) => return JVal.Bool(like_match(a, b)),
+            _ => return JVal.Bool(false),
+        }
+    }
+    if name == "getelement" && vals.len() >= 2 {
+        let key = str_of_primitive(vals[1])
+        match key {
+            .Some(k) => return jv_get_or_undefined(jv_clone(vals[0]), k),
+            .None => return JVal.Undefined,
+        }
+    }
+    JVal.Undefined
+}
+
+fn true_truthy_num(v: JVal) -> bool {
+    match v {
+        .Num(n) => match jv_num_f64(n) {
+            .Some(x) => x != 0.0,
+            .None => false,
+        },
+        _ => false,
+    }
+}
+
+fn floor_f64(x: f64) -> f64 {
+    let i = x.to_i64()
+    let f = i.to_f64()
+    if x < 0.0 && f != x { f - 1.0 } else { f }
+}
+
+fn ceil_f64(x: f64) -> f64 {
+    let i = x.to_i64()
+    let f = i.to_f64()
+    if x > 0.0 && f != x { f + 1.0 } else { f }
+}
+
+fn sqrt_f64(x: f64) -> f64 {
+    if x <= 0.0 { return 0.0 }
+    let g = x
+    let i: u64 = 0
+    while i < 32 {
+        g = 0.5 * (g + x / g)
+        i += 1
+    }
+    g
+}
+
+fn pow_f64(x: f64, n: i64) -> f64 {
+    let exp = if n < 0 { -n } else { n }
+    let r = 1.0
+    let i: i64 = 0
+    while i < exp {
+        r = r * x
+        i += 1
+    }
+    if n < 0 { 1.0 / r } else { r }
+}
+
+fn cmp_op(op: str, left: JVal, right: JVal) -> JVal {
+    if op == "=" { return JVal.Bool(jv_equal(left, right)) }
+    if op == "!=" { return JVal.Bool(!jv_equal(left, right)) }
+    let ord = jv_compare(jv_clone(left), jv_clone(right))
+    if op == "<" { return JVal.Bool(ord is .Less) }
+    if op == "<=" { return JVal.Bool(ord is .Less || ord is .Equal) }
+    if op == ">" { return JVal.Bool(ord is .Greater) }
+    if op == ">=" { return JVal.Bool(ord is .Greater || ord is .Equal) }
+    JVal.Bool(false)
+}
+
+fn arith_op(op: str, left: JVal, right: JVal) -> JVal {
+    if op == "+" {
+        if left is .Str(_) || right is .Str(_) {
+            match jv_concat_str(jv_clone(left), jv_clone(right)) {
+                .Some(v) => return v,
+                .None => return JVal.Undefined,
+            }
+        }
+    }
+    let a = jv_to_num(jv_clone(left))
+    let b = jv_to_num(jv_clone(right))
+    match (a, b) {
+        (.Some(x), .Some(y)) => {
+            if op == "+" { return JVal.Num(format_num_f64(x + y)) }
+            if op == "-" { return JVal.Num(format_num_f64(x - y)) }
+            if op == "*" { return JVal.Num(format_num_f64(x * y)) }
+            if op == "/" {
+                if y == 0.0 { return JVal.Undefined }
+                return JVal.Num(format_num_f64(x / y))
+            }
+            if op == "%" {
+                if y == 0.0 { return JVal.Undefined }
+                let q = (x / y).to_i64()
+                return JVal.Num(format_num_f64(x - q.to_f64() * y))
+            }
+            return JVal.Undefined
+        },
+        _ => JVal.Undefined,
+    }
+}
+
+fn eval_node(q: QueryAst, idx: u64, doc: JVal, params: Vec<QParam>, aggs: Vec<QAgg>) -> JVal {
+    let node = q.nodes[idx]
+    match node {
+        .Undefined => JVal.Undefined,
+        .Null => JVal.Null,
+        .Bool(b) => JVal.Bool(b),
+        .Num(_f, raw) => JVal.Num(raw.clone()),
+        .Str(s) => JVal.Str(s.clone()),
+        .Param(name) => param_get(params, name),
+        .Root => jv_clone(doc),
+        .Field { base: base, name: name } => {
+            let b = eval_node(q, base, doc, params, aggs)
+            let r = jv_get_or_undefined(b, name)
+            if r is .Undefined {
+                // Case-insensitive fallback is not Cosmos behavior; keep undefined.
+            }
+            r
+        },
+        .Index { base: base, idx: ix } => {
+            let b = eval_node(q, base, doc, params, aggs)
+            jv_at(b, ix)
+        },
+        .Unary { op: op, expr: expr } => {
+            let v = eval_node(q, expr, doc, params, aggs)
+            if op == "not" {
+                if v is .Bool(b) {
+                    return JVal.Bool(!b)
+                }
+                if v is .Undefined {
+                    return JVal.Undefined
+                }
+                return JVal.Bool(!jv_truthy(v))
+            }
+            if op == "-" {
+                match jv_to_num(v) {
+                    .Some(x) => return JVal.Num(format_num_f64(-x)),
+                    .None => return JVal.Undefined,
+                }
+            }
+            v
+        },
+        .Binary { op: op, left: left, right: right } => {
+            if op == "and" {
+                let l = eval_node(q, left, doc, params, aggs)
+                if !jv_truthy(l) { return JVal.Bool(false) }
+                return JVal.Bool(jv_truthy(eval_node(q, right, doc, params, aggs)))
+            }
+            if op == "or" {
+                let l = eval_node(q, left, doc, params, aggs)
+                if jv_truthy(l) { return JVal.Bool(true) }
+                return JVal.Bool(jv_truthy(eval_node(q, right, doc, params, aggs)))
+            }
+            let lv = eval_node(q, left, doc, params, aggs)
+            let rv = eval_node(q, right, doc, params, aggs)
+            if op == "=" || op == "!=" || op == "<" || op == "<=" || op == ">" || op == ">=" {
+                return cmp_op(op, lv, rv)
+            }
+            arith_op(op, lv, rv)
+        },
+        .Between { value: value, low: low, high: high, negated: negated } => {
+            let v = eval_node(q, value, doc, params, aggs)
+            let lo = eval_node(q, low, doc, params, aggs)
+            let hi = eval_node(q, high, doc, params, aggs)
+            let c1 = jv_compare(jv_clone(v), jv_clone(lo))
+            let c2 = jv_compare(jv_clone(v), jv_clone(hi))
+            let inside = (c1 is .Greater || c1 is .Equal) && (c2 is .Less || c2 is .Equal)
+            JVal.Bool(if negated { !inside } else { inside })
+        },
+        .In { value: value, items: items, negated: negated } => {
+            let v = eval_node(q, value, doc, params, aggs)
+            let found = false
+            for it in items {
+                let iv = eval_node(q, it, doc, params, aggs)
+                if jv_equal(jv_clone(v), iv) {
+                    found = true
+                    break
+                }
+            }
+            JVal.Bool(if negated { !found } else { found })
+        },
+        .Like { value: value, pattern: pattern, negated: negated } => {
+            let v = eval_node(q, value, doc, params, aggs)
+            let p = eval_node(q, pattern, doc, params, aggs)
+            let a = str_of_primitive(v)
+            let b = str_of_primitive(p)
+            let matched = match (a, b) {
+                (.Some(x), .Some(y)) => like_match(x, y),
+                _ => false,
+            }
+            JVal.Bool(if negated { !matched } else { matched })
+        },
+        .ArrayLit(items) => {
+            let out = Vec.with_capacity(items.len())
+            for it in items {
+                out.push(eval_node(q, it, jv_clone(doc), params, aggs))
+            }
+            JVal.Arr(out)
+        },
+        .Call { name: name, args: args } => {
+            if is_aggregate_name(name) {
+                match agg_find(aggs, idx) {
+                    .Some(v) => return v,
+                    .None => return JVal.Undefined,
+                }
+            }
+            eval_call(q, name, args, doc, params, aggs)
+        },
+    }
+}
+
+fn collect_aggs(q: QueryAst) -> Vec<u64> {
+    let out = Vec.new()
+    let i: u64 = 0
+    while i < q.nodes.len() {
+        let node = q.nodes[i]
+        match node {
+            .Call { name: name, args: _ } => {
+                if is_aggregate_name(name) {
+                    out.push(i)
+                }
+            },
+            _ => {},
+        }
+        i += 1
+    }
+    out
+}
+
+fn compute_aggs(q: QueryAst, agg_nodes: Vec<u64>, docs: Vec<JVal>, params: Vec<QParam>) -> Vec<QAgg> {
+    let out = Vec.with_capacity(agg_nodes.len())
+    let no_aggs: Vec<QAgg> = Vec.new()
+    let ai: u64 = 0
+    while ai < agg_nodes.len() {
+        let node_idx = agg_nodes[ai]
+        let node = q.nodes[node_idx]
+        let name = match node {
+            .Call { name: name, args: _ } => name.clone(),
+            _ => "count".clone(),
+        }
+        let args = match node {
+            .Call { name: _name, args: args } => args,
+            _ => Vec.new(),
+        }
+        if name == "count" {
+            let total: u64 = 0
+            if args.len() == 0 {
+                total = docs.len()
+            } else {
+                let arg = args[0]
+                let di: u64 = 0
+                while di < docs.len() {
+                    let v = eval_node(q, arg, jv_clone(docs[di]), params, no_aggs)
+                    match v {
+                        .Undefined => {},
+                        .Null => {},
+                        _ => total += 1,
+                    }
+                    di += 1
+                }
+            }
+            out.push(QAgg { node: node_idx, val: JVal.Num(std.text.show(total)) })
+            ai += 1
+            continue
+        }
+        if name == "sum" || name == "avg" {
+            let sum: f64 = 0.0
+            let count: u64 = 0
+            let arg = if args.len() > 0 { args[0] } else { 0 }
+            let di: u64 = 0
+            while di < docs.len() {
+                let v = eval_node(q, arg, jv_clone(docs[di]), params, no_aggs)
+                match jv_to_num(v) {
+                    .Some(x) => { sum += x; count += 1 },
+                    .None => {},
+                }
+                di += 1
+            }
+            if count == 0 {
+                out.push(QAgg { node: node_idx, val: JVal.Undefined })
+            } else if name == "sum" {
+                out.push(QAgg { node: node_idx, val: JVal.Num(format_num_f64(sum)) })
+            } else {
+                out.push(QAgg { node: node_idx, val: JVal.Num(format_num_f64(sum / count.to_f64())) })
+            }
+            ai += 1
+            continue
+        }
+        // min / max
+        let found = false
+        let best = JVal.Undefined
+        let arg = if args.len() > 0 { args[0] } else { 0 }
+        let di: u64 = 0
+        while di < docs.len() {
+            let v = eval_node(q, arg, jv_clone(docs[di]), params, no_aggs)
+            match v {
+                .Undefined => {},
+                .Null => {},
+                _ => {
+                    if !found {
+                        best = jv_clone(v)
+                        found = true
+                    } else {
+                        let ord = jv_compare(jv_clone(v), jv_clone(best))
+                        if (name == "min" && ord is .Less) || (name == "max" && ord is .Greater) {
+                            best = jv_clone(v)
+                        }
+                    }
+                },
+            }
+            di += 1
+        }
+        if found {
+            out.push(QAgg { node: node_idx, val: best })
+        } else {
+            out.push(QAgg { node: node_idx, val: JVal.Undefined })
+        }
+        ai += 1
+    }
+    out
+}
+
+fn project_doc(q: QueryAst, doc: JVal, params: Vec<QParam>, aggs: Vec<QAgg>) -> JVal {
+    if q.projections.len() == 1 {
+        let p = q.projections[0]
+        if p.is_star {
+            return jv_clone(doc)
+        }
+        let v = eval_node(q, p.expr, doc, params, aggs)
+        if q.is_value {
+            if v is .Undefined { return JVal.Null }
+            return v
+        }
+        if p.expr < q.nodes.len() && (q.nodes[p.expr] is .Root) && !p.explicit_alias {
+            return jv_clone(doc)
+        }
+        if v is .Undefined { return JVal.Obj(Vec.new()) }
+        let fields = Vec.new()
+        fields.push(field(p.alias.clone(), v))
+        return JVal.Obj(fields)
+    }
+    let fields = Vec.new()
+    let pi: u64 = 0
+    while pi < q.projections.len() {
+        let p = q.projections[pi]
+        if p.is_star {
+            match jv_clone(doc) {
+                .Obj(df) => {
+                    let j: u64 = 0
+                    while j < df.len() {
+                        fields.push(field(df[j].key.clone(), jv_clone(df[j].val)))
+                        j += 1
+                    }
+                },
+                _ => {},
+            }
+        } else {
+            let v = eval_node(q, p.expr, doc, params, aggs)
+            if !(v is .Undefined) {
+                fields.push(field(p.alias.clone(), v))
+            }
+        }
+        pi += 1
+    }
+    JVal.Obj(fields)
+}
+
+fn row_less(a: QRow, b: QRow, orders: Vec<QOrder>) -> bool {
+    let i: u64 = 0
+    while i < orders.len() {
+        let ord = jv_compare(jv_clone(a.keys[i]), jv_clone(b.keys[i]))
+        if ord is .Less {
+            if orders[i].desc { return false } else { return true }
+        }
+        if ord is .Greater {
+            if orders[i].desc { return true } else { return false }
+        }
+        i += 1
+    }
+    a.ord < b.ord
+}
+
+fn clone_row(r: QRow) -> QRow {
+    let keys = Vec.with_capacity(r.keys.len())
+    for k in r.keys {
+        keys.push(jv_clone(k))
+    }
+    QRow { doc: jv_clone(r.doc), keys: keys, ord: r.ord }
+}
+
+fn sort_matching(q: QueryAst, docs: Vec<JVal>, params: Vec<QParam>) -> Vec<JVal> {
+    if q.orders.len() == 0 {
+        let out0 = Vec.with_capacity(docs.len())
+        for d in docs {
+            out0.push(jv_clone(d))
+        }
+        return out0
+    }
+    let rows = Vec.with_capacity(docs.len())
+    let no_aggs: Vec<QAgg> = Vec.new()
+    let i: u64 = 0
+    while i < docs.len() {
+        let keys = Vec.with_capacity(q.orders.len())
+        let oi: u64 = 0
+        while oi < q.orders.len() {
+            let key = eval_node(q, q.orders[oi].expr, jv_clone(docs[i]), params, no_aggs)
+            keys.push(key)
+            oi += 1
+        }
+        rows.push(QRow { doc: jv_clone(docs[i]), keys: keys, ord: i })
+        i += 1
+    }
+    // Stable insertion sort: datasets are intentionally small in the emulator.
+    let k: u64 = 1
+    while k < rows.len() {
+        let cur = clone_row(rows[k])
+        let j = k
+        while j > 0 {
+            let prev = clone_row(rows[j - 1])
+            if !row_less(cur, prev, q.orders) {
+                break
+            }
+            rows[j] = clone_row(rows[j - 1])
+            j -= 1
+        }
+        rows[j] = cur
+        k += 1
+    }
+    let out = Vec.with_capacity(rows.len())
+    for r in rows {
+        out.push(jv_clone(r.doc))
+    }
+    out
+}
+
+fn parse_cont_offset(token: str) -> u64 {
+    if token.len() == 0 { return 0 }
+    let pos = try { token.find(":")? } catch { std.NotFound {} => std.u64.MAX }
+    let raw = if pos == std.u64.MAX { token.clone() } else { token[pos + 1..token.len()].clone() }
+    try { std.num.parse_u64(raw.trim())? } catch { _ => 0 }
+}
+
+pub fn parse_parameters(body: JVal) -> Vec<QParam> fails { ApiError } {
+    let out = Vec.new()
+    match jv_get(body, "parameters") {
+        .None => return out,
+        .Some(JVal.Null) => return out,
+        .Some(pv) => {
+            match pv {
+                .Arr(items) => {
+                    let i: u64 = 0
+                    while i < items.len() {
+                        let it = jv_clone(items[i])
+                        let name = match jv_get_str(jv_clone(it), "name") {
+                            .Some(s) => s,
+                            .None => fail bad_request("BadRequest", "Each query parameter must have a string name."),
+                        }
+                        let val = match jv_get(it, "value") {
+                            .Some(v) => v,
+                            .None => JVal.Undefined,
+                        }
+                        out.push(QParam { name: name, val: val })
+                        i += 1
+                    }
+                },
+                _ => fail bad_request("BadRequest", "Query parameters must be an array."),
+            }
+        },
+    }
+    out
+}
+
+pub fn extract_query_text(body: JVal) -> Option<str> {
+    jv_get_str(body, "query")
+}
+
+pub fn run_query_page(src: str, params: Vec<QParam>, docs: Vec<JVal>, page_size: u64, continuation: str) -> QueryPage fails { ApiError } {
+    let q = parse_query_sql(src)?
+    let matched = Vec.new()
+    let no_aggs: Vec<QAgg> = Vec.new()
+    let di: u64 = 0
+    while di < docs.len() {
+        let d = jv_clone(docs[di])
+        let keep = match q.where_expr {
+            .Some(w) => jv_truthy(eval_node(q, w, jv_clone(d), params, no_aggs)),
+            .None => true,
+        }
+        if keep {
+            matched.push(d)
+        }
+        di += 1
+    }
+    let agg_nodes = collect_aggs(q)
+    let has_aggs = agg_nodes.len() > 0
+    let results = Vec.new()
+    if has_aggs {
+        let aggs = compute_aggs(q, agg_nodes, matched, params)
+        let empty_doc = JVal.Obj(Vec.new())
+        let projected = project_doc(q, empty_doc, params, aggs)
+        results.push(projected)
+    } else {
+        let ordered = sort_matching(q, matched, params)
+        let projected = Vec.with_capacity(ordered.len())
+        let empty_aggs: Vec<QAgg> = Vec.new()
+        let oi: u64 = 0
+        while oi < ordered.len() {
+            let out_val = project_doc(q, jv_clone(ordered[oi]), params, empty_aggs)
+            projected.push(out_val)
+            oi += 1
+        }
+        if q.distinct {
+            let seen = Set.with_capacity(projected.len())
+            let pi: u64 = 0
+            while pi < projected.len() {
+                let key = jval_to_str(jv_clone(projected[pi]))
+                if seen.insert(key) {
+                    results.push(jv_clone(projected[pi]))
+                }
+                pi += 1
+            }
+        } else {
+            for pv in projected { results.push(jv_clone(pv)) }
+        }
+    }
+    let start0 = q.offset
+    let start = parse_cont_offset(continuation)
+    if start < start0 {
+        start = start0
+    }
+    let end = results.len()
+    if q.limit is Some(l) {
+        let lim_end = start0 + l
+        if lim_end < end { end = lim_end }
+    }
+    if q.top is Some(t) {
+        let top_end = start0 + t
+        if top_end < end { end = top_end }
+    }
+    let page_count = if page_size == 0 { 1000 } else { page_size }
+    let page_end = if start + page_count < end { start + page_count } else { end }
+    if start > end {
+        start = end
+        page_end = end
+    }
+    let page = Vec.new()
+    let i = start
+    while i < page_end {
+        page.push(jv_clone(results[i]))
+        i += 1
+    }
+    let next_cont = if page_end < end { "cs:${page_end}" } else { "".clone() }
+    QueryPage { docs: page, continuation: next_cont }
+}
+
+pub fn run_query_all(src: str, params: Vec<QParam>, docs: Vec<JVal>) -> Vec<JVal> fails { ApiError } {
+    let page = run_query_page(src, params, docs, 0, "")?
+    page.docs
+}
+
+pub fn parse_condition_where(condition: str) -> str {
+    let t = condition.trim()
+    let low = ascii_lower(t)
+    // Patch filter predicates commonly arrive as "FROM c WHERE ..." or a bare predicate.
+    if low.starts_with("from") {
+        let wpos = try { low.find("where")? } catch { std.NotFound {} => std.u64.MAX }
+        if wpos != std.u64.MAX {
+            return t[wpos + 5..t.len()].trim().clone()
+        }
+        return "true".clone()
+    }
+    t.clone()
+}
+
+pub fn eval_condition(condition: str, doc: JVal, params: Vec<QParam>) -> bool {
+    let cond = parse_condition_where(condition)
+    let sql = "SELECT VALUE 1 FROM c WHERE ${cond}"
+    let ast_opt: Option<QueryAst> = try { .Some(parse_query_sql(sql)?) } catch { _ => .None }
+    match ast_opt {
+        .Some(q) => {
+            match q.where_expr {
+                .Some(w) => jv_truthy(eval_node(q, w, doc, params, Vec.new())),
+                .None => true,
+            }
+        },
+        .None => false,
+    }
+}

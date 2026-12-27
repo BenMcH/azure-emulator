@@ -1,5 +1,125 @@
 <img src="assets/icon.svg" width="64" height="64" alt="">
 
-# azure-emulator
+# Azure Emulator
 
-Created in [T3 Code](https://t3.codes).
+[![Integration tests](https://github.com/BenMcH/azure-emulator/actions/workflows/ci.yml/badge.svg)](https://github.com/BenMcH/azure-emulator/actions/workflows/ci.yml)
+
+Run Azure SDK integration tests locally with one in-memory process. Nine data
+plane services share eight ports and one event loop written in Blood. Restart
+the container to clear all data. No Azure subscription is required.
+
+## Quick start
+
+Download the Linux x86-64 image from [release 0.1](https://github.com/BenMcH/azure-emulator/releases/tag/0.1)
+and start all endpoints on loopback.
+
+```sh
+curl -fL https://github.com/BenMcH/azure-emulator/releases/download/0.1/azure-emulator-linux-amd64.tar.gz | docker load
+docker run --rm -p 127.0.0.1:5672:5672 -p 127.0.0.1:8081:8081 -p 127.0.0.1:8443:8443 \
+  -p 127.0.0.1:10000-10003:10000-10003 -p 127.0.0.1:18082:18082 ghcr.io/benmch/azure-emulator:0.1
+```
+
+Try the [Cosmos Python example](#cosmos-db-for-nosql) below or open a service
+guide for SDK configuration and compatibility limits.
+
+**For isolated tests only.** Use fake credentials. Authentication is simulated,
+the image contains a disposable TLS key, and some Azure behaviors are incomplete.
+Service Bus uses plain AMQP. Key Vault currently supports secrets. This is an
+independent project with no Microsoft affiliation.
+
+## Endpoints
+
+| Endpoint | Default URL | Overrides |
+| --- | --- | --- |
+| [Service Bus (AMQP)](servicebus/README.md) | `sb://localhost:5672` | `SERVICEBUS_HOST`, `SERVICEBUS_PORT` |
+| [Cosmos DB for NoSQL](cosmos/README.md) | `http://127.0.0.1:8081` | `COSMOS_HOST`, `COSMOS_PORT` |
+| [Key Vault Secrets](keyvault/README.md) | `https://127.0.0.1:8443` | `KEYVAULT_HOST`, `KEYVAULT_PORT` |
+| Blob and Data Lake | `http://127.0.0.1:10000/<account>` | `BLOB_HOST`, `BLOB_PORT` |
+| [Queue Storage](queues/README.md) | `http://127.0.0.1:10001/<account>` | `QUEUES_HOST`, `QUEUES_PORT` |
+| [Table Storage](tables/README.md) | `http://127.0.0.1:10002/<account>` | `TABLES_HOST`, `TABLES_PORT` |
+| [Azure Files](files/README.md) | `http://127.0.0.1:10003/<account>` | `FILES_HOST`, `FILES_PORT` |
+| [App Configuration](appconfig/README.md) | `http://127.0.0.1:18082` | `APPCONFIG_HOST`, `APPCONFIG_PORT` |
+
+Service Bus message locks default to 30 seconds. Set `SERVICEBUS_LOCK_MS` to
+change the duration in milliseconds. Session locks inherit that duration unless
+you set `SERVICEBUS_SESSION_LOCK_MS` separately.
+
+## Build from source
+
+Run `./azure-emulator` with Blood 0.0.25, Clang and OpenSSL installed, or build the image locally.
+
+Build on Linux with Blood, OpenSSL, binutils and Docker. The image uses the build host's
+architecture and runtime libraries. All ports belong to the same executable.
+
+```sh
+./packaging/image.sh
+docker run --rm \
+  -p 127.0.0.1:5672:5672 -p 127.0.0.1:8081:8081 -p 127.0.0.1:8443:8443 \
+  -p 127.0.0.1:10000-10003:10000-10003 -p 127.0.0.1:18082:18082 \
+  azure-emulator:local
+```
+
+Each image build generates a disposable local certificate and private key shared by containers from that image. Use only for local tests. To supply a different pair, mount the files and set `KEYVAULT_CERT` and `KEYVAULT_KEY` to their container paths.
+
+Run `make test-monolith` against a fresh local source build on the default ports.
+Or run `./packaging/test.sh` to test the built image on temporary loopback ports.
+The Docker test runner sets both lock durations to 1,200 ms so expiry and
+redelivery tests run against the same process as the other SDK suites.
+
+## Cosmos DB for NoSQL
+
+Use the HTTP gateway with a disposable base64 key. The emulator accepts local
+test credentials without validating signatures. See [Cosmos DB support](cosmos/README.md)
+for the SQL subset, partition behavior and limitations.
+
+```python
+from azure.cosmos import CosmosClient, PartitionKey
+
+with CosmosClient("http://127.0.0.1:8081", credential="bG9jYWw=") as client:
+    db = client.create_database_if_not_exists(id="shop")
+    orders = db.create_container_if_not_exists(id="orders", partition_key=PartitionKey(path="/tenant"))
+    orders.upsert_item({"id": "42", "tenant": "north", "amount": 17})
+    assert orders.read_item(item="42", partition_key="north")["amount"] == 17
+```
+
+## Development
+
+Install Blood, GNU Make and uv. Run `make setup` to install the Python SDKs
+and pytest in a local Python 3.12 environment.
+
+| Service | Start | SDK suite |
+| --- | --- | --- |
+| Service Bus | `make run-servicebus` | `make test-servicebus` |
+| Cosmos DB for NoSQL | `make run-cosmos` | `make test-cosmos` |
+| Key Vault | `make run-keyvault` | `make test-keyvault` |
+| App Configuration | `make run-appconfig` | `make test-appconfig` |
+| Blob and Data Lake | `make run-blob` | `make test-blob` |
+| Queue Storage | `make run-queues` | `make test-queues` |
+| Table Storage | `make run-tables` | `make test-tables` |
+| Azure Files | `make run-files` | `make test-files` |
+
+Run `make -k test` to exercise all suites and continue after failures.
+Each suite runs in a separate Python process.
+
+## Benchmarks
+
+After building the image, run `make setup && .venv/bin/python benchmarks/docker.py`.
+Actions also records results in each run summary. One local Linux run measured a
+15.36 MB image and a median **256 ms** from invoking Docker to a successful
+Cosmos gateway response over five fresh starts. This includes port discovery
+and excludes image pulls.
+
+| SDK workers | Reads/s | Median | p95 |
+| ---: | ---: | ---: | ---: |
+| 1 | 649 | 1.51 ms | 1.65 ms |
+| 8 | 374 | 19.84 ms | 38.66 ms |
+
+Each row uses 32 warmups and 1,000 validated Cosmos point reads with a 1 KiB
+payload through one Python SDK client. Results include client and Docker
+network overhead. They measure this workload on one host, not server capacity.
+
+## Releases
+
+Pull requests and pushes to main build the image and run the Python SDK suites
+against it. Numeric release tags also publish that tested image to GHCR and
+attach a compressed Docker archive to GitHub Releases.

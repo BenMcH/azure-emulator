@@ -1,0 +1,1501 @@
+namespace files
+
+pub struct Meta {
+    name: str,
+    value: str,
+}
+
+@derive(Copy)
+pub struct ByteRange {
+    start: u64,
+    end: u64,
+}
+
+pub struct DirNode {
+    metadata: Vec<Meta>,
+    etag: str,
+    modified_ns: i64,
+    creation_ns: i64,
+    file_id: str,
+    parent_id: str,
+    attributes: str,
+}
+
+pub struct FileNode {
+    metadata: Vec<Meta>,
+    data: Vec<u8>,
+    ranges: Vec<ByteRange>,
+    etag: str,
+    modified_ns: i64,
+    creation_ns: i64,
+    content_type: str,
+    content_encoding: str,
+    content_language: str,
+    content_disposition: str,
+    cache_control: str,
+    content_md5: str,
+    file_id: str,
+    parent_id: str,
+    attributes: str,
+}
+
+pub struct ShareNode {
+    metadata: Vec<Meta>,
+    quota: u64,
+    access_tier: str,
+    etag: str,
+    modified_ns: i64,
+    creation_ns: i64,
+    dirs: Map<str, DirNode>,
+    files: Map<str, FileNode>,
+    snapshots: Vec<str>,
+}
+
+pub struct AccountNode {
+    shares: Map<str, ShareNode>,
+}
+
+pub struct Store {
+    accounts: Map<str, AccountNode>,
+    seq: u64,
+}
+
+pub struct ShareInfo {
+    name: str,
+    metadata: Vec<Meta>,
+    quota: u64,
+    access_tier: str,
+    etag: str,
+    modified_ns: i64,
+}
+
+pub struct DirInfo {
+    path: str,
+    metadata: Vec<Meta>,
+    etag: str,
+    modified_ns: i64,
+    creation_ns: i64,
+    file_id: str,
+    parent_id: str,
+    attributes: str,
+}
+
+pub struct FileInfo {
+    path: str,
+    metadata: Vec<Meta>,
+    etag: str,
+    modified_ns: i64,
+    creation_ns: i64,
+    content_length: u64,
+    content_type: str,
+    content_encoding: str,
+    content_language: str,
+    content_disposition: str,
+    cache_control: str,
+    content_md5: str,
+    file_id: str,
+    parent_id: str,
+    attributes: str,
+    ranges: Vec<ByteRange>,
+}
+
+pub struct ListItem {
+    name: str,
+    is_dir: bool,
+    metadata: Vec<Meta>,
+    etag: str,
+    modified_ns: i64,
+    creation_ns: i64,
+    content_length: u64,
+    file_id: str,
+    parent_id: str,
+    attributes: str,
+}
+
+pub struct DirListing {
+    items: Vec<ListItem>,
+    next_marker: str,
+}
+
+pub struct ShareListing {
+    items: Vec<ShareInfo>,
+    next_marker: str,
+}
+
+pub struct ReadResult {
+    info: FileInfo,
+    body: std.bytes.Bytes,
+    content_range: str,
+    partial: bool,
+}
+
+pub struct FileUpdate {
+    has_resize: bool,
+    new_size: u64,
+    has_content_type: bool,
+    content_type: str,
+    has_content_encoding: bool,
+    content_encoding: str,
+    has_content_language: bool,
+    content_language: str,
+    has_content_disposition: bool,
+    content_disposition: str,
+    has_cache_control: bool,
+    cache_control: str,
+    has_content_md5: bool,
+    content_md5: str,
+    has_attributes: bool,
+    attributes: str,
+}
+
+pub fn Store.new() -> Store {
+    Store { accounts: Map.new(), seq: 0 }
+}
+
+pub fn copy_meta(m: Meta) -> Meta {
+    Meta { name: m.name.clone(), value: m.value.clone() }
+}
+
+pub fn copy_metas(xs: [Meta]) -> Vec<Meta> {
+    let out = Vec.with_capacity(xs.len())
+    for i in 0..xs.len() {
+        out.push(Meta { name: xs[i].name.clone(), value: xs[i].value.clone() })
+    }
+    out
+}
+
+pub fn copy_ranges(xs: [ByteRange]) -> Vec<ByteRange> {
+    let out = Vec.with_capacity(xs.len())
+    for i in 0..xs.len() {
+        out.push(ByteRange { start: xs[i].start, end: xs[i].end })
+    }
+    out
+}
+
+pub fn Store.next_etag(mut s: Store) -> str {
+    s.seq += 1
+    let text = "0x8D"
+    std.text.push_u64(mut text, s.seq)
+    text
+}
+
+pub fn Store.next_id(mut s: Store) -> str {
+    s.seq += 1
+    let text = "0x"
+    std.text.push_u64(mut text, s.seq * 0x9e3779b9u64 + 16u64)
+    text
+}
+
+pub fn AccountNode.new() -> AccountNode {
+    AccountNode { shares: Map.new() }
+}
+
+pub fn ShareNode.new(mut s: Store, metadata: Vec<Meta>, quota: u64, access_tier: str, now_ns: i64) -> ShareNode {
+    let etag = s.next_etag()
+    ShareNode {
+        metadata: metadata.clone(),
+        quota: quota,
+        access_tier: access_tier.clone(),
+        etag: etag,
+        modified_ns: now_ns,
+        creation_ns: now_ns,
+        dirs: Map.new(),
+        files: Map.new(),
+        snapshots: Vec.new(),
+    }
+}
+
+pub fn make_share_info(name: str, metadata: [Meta], quota: u64, access_tier: str, etag: str, modified_ns: i64) -> ShareInfo {
+    ShareInfo {
+        name: name.clone(),
+        metadata: copy_metas(metadata),
+        quota: quota,
+        access_tier: access_tier.clone(),
+        etag: etag.clone(),
+        modified_ns: modified_ns,
+    }
+}
+
+pub fn share_node_info(name: str, sh: ShareNode) -> ShareInfo {
+    make_share_info(name, sh.metadata, sh.quota, sh.access_tier, sh.etag, sh.modified_ns)
+}
+
+pub fn make_dir_info(path: str, d: DirNode) -> DirInfo {
+    DirInfo {
+        path: path.clone(),
+        metadata: copy_metas(d.metadata),
+        etag: d.etag.clone(),
+        modified_ns: d.modified_ns,
+        creation_ns: d.creation_ns,
+        file_id: d.file_id.clone(),
+        parent_id: d.parent_id.clone(),
+        attributes: d.attributes.clone(),
+    }
+}
+
+pub fn make_file_info(path: str, f: FileNode) -> FileInfo {
+    FileInfo {
+        path: path.clone(),
+        metadata: copy_metas(f.metadata),
+        etag: f.etag.clone(),
+        modified_ns: f.modified_ns,
+        creation_ns: f.creation_ns,
+        content_length: f.data.len(),
+        content_type: f.content_type.clone(),
+        content_encoding: f.content_encoding.clone(),
+        content_language: f.content_language.clone(),
+        content_disposition: f.content_disposition.clone(),
+        cache_control: f.cache_control.clone(),
+        content_md5: f.content_md5.clone(),
+        file_id: f.file_id.clone(),
+        parent_id: f.parent_id.clone(),
+        attributes: f.attributes.clone(),
+        ranges: copy_ranges(f.ranges),
+    }
+}
+
+pub fn Store.create_share(mut s: Store, account: str, name: str, metadata: Vec<Meta>, quota: u64, access_tier: str, now_ns: i64) -> ShareInfo fails { ApiError } {
+    if name.len() == 0 {
+        fail bad_request("The share name must not be empty.")
+    }
+    let acc = match s.accounts.remove(account) {
+        .Some(a) => a,
+        .None => AccountNode.new(),
+    }
+    if acc.shares.contains(name) {
+        s.accounts.insert(account.clone(), acc)
+        fail exists_error("ShareAlreadyExists", "The specified share already exists.")
+    }
+    let sh = ShareNode.new(mut s, metadata, quota, access_tier, now_ns)
+    let info = share_node_info(name, sh)
+    acc.shares.insert(name.clone(), sh)
+    s.accounts.insert(account.clone(), acc)
+    info
+}
+
+pub fn Store.delete_share(mut s: Store, account: str, name: str) fails { ApiError } {
+    let acc = match s.accounts.remove(account) {
+        .Some(a) => a,
+        .None => fail not_found_share(),
+    }
+    if acc.shares.remove(name) is .None {
+        s.accounts.insert(account.clone(), acc)
+        fail not_found_share()
+    }
+    s.accounts.insert(account.clone(), acc)
+    ()
+}
+
+pub fn Store.get_share(mut s: Store, account: str, name: str) -> ShareInfo fails { ApiError } {
+    let acc = match s.accounts.remove(account) {
+        .Some(a) => a,
+        .None => fail not_found_share(),
+    }
+    let sh = match acc.shares.remove(name) {
+        .Some(v) => v,
+        .None => {
+            s.accounts.insert(account.clone(), acc)
+            fail not_found_share()
+        },
+    }
+    let info = share_node_info(name, sh)
+    acc.shares.insert(name.clone(), sh)
+    s.accounts.insert(account.clone(), acc)
+    info
+}
+
+pub fn Store.set_share_metadata(mut s: Store, account: str, name: str, metadata: Vec<Meta>, now_ns: i64) -> ShareInfo fails { ApiError } {
+    let acc = match s.accounts.remove(account) {
+        .Some(a) => a,
+        .None => fail not_found_share(),
+    }
+    let sh = match acc.shares.remove(name) {
+        .Some(v) => v,
+        .None => {
+            s.accounts.insert(account.clone(), acc)
+            fail not_found_share()
+        },
+    }
+    let etag = s.next_etag()
+    sh.metadata = metadata.clone()
+    sh.etag = etag
+    sh.modified_ns = now_ns
+    let info = share_node_info(name, sh)
+    acc.shares.insert(name.clone(), sh)
+    s.accounts.insert(account.clone(), acc)
+    info
+}
+
+pub fn Store.set_share_properties(
+    mut s: Store,
+    account: str,
+    name: str,
+    has_quota: bool,
+    quota: u64,
+    has_tier: bool,
+    access_tier: str,
+    now_ns: i64,
+) -> ShareInfo fails { ApiError } {
+    let acc = match s.accounts.remove(account) {
+        .Some(a) => a,
+        .None => fail not_found_share(),
+    }
+    let sh = match acc.shares.remove(name) {
+        .Some(v) => v,
+        .None => {
+            s.accounts.insert(account.clone(), acc)
+            fail not_found_share()
+        },
+    }
+    if has_quota {
+        if quota == 0 || quota > 5120 {
+            acc.shares.insert(name.clone(), sh)
+            s.accounts.insert(account.clone(), acc)
+            fail bad_request("The share quota must be between 1 and 5120 GiB.")
+        }
+        sh.quota = quota
+    }
+    if has_tier {
+        sh.access_tier = access_tier.clone()
+    }
+    let etag = s.next_etag()
+    sh.etag = etag
+    sh.modified_ns = now_ns
+    let info = share_node_info(name, sh)
+    acc.shares.insert(name.clone(), sh)
+    s.accounts.insert(account.clone(), acc)
+    info
+}
+
+pub fn Store.create_snapshot(mut s: Store, account: str, name: str, now_ns: i64) -> str fails { ApiError } {
+    let acc = match s.accounts.remove(account) {
+        .Some(a) => a,
+        .None => fail not_found_share(),
+    }
+    let sh = match acc.shares.remove(name) {
+        .Some(v) => v,
+        .None => {
+            s.accounts.insert(account.clone(), acc)
+            fail not_found_share()
+        },
+    }
+    let snap = iso_date(now_ns)
+    let etag = s.next_etag()
+    sh.etag = etag
+    sh.modified_ns = now_ns
+    sh.snapshots.push(snap.clone())
+    acc.shares.insert(name.clone(), sh)
+    s.accounts.insert(account.clone(), acc)
+    snap
+}
+
+fn str_gt(a: str, b: str) -> bool {
+    std.text.cmp(a, b) is .Greater
+}
+
+pub fn Store.list_shares(mut s: Store, account: str, prefix: str, marker: str, maxresults: u64) -> ShareListing {
+    let out = Vec.new()
+    let acc_opt = s.accounts.remove(account)
+    if acc_opt is .None {
+        return ShareListing { items: out, next_marker: "" }
+    }
+    let acc = acc_opt.unwrap_or(AccountNode.new())
+    let names = Vec.new()
+    for k in acc.shares.keys_view() {
+        names.push(k.clone())
+    }
+    names.sort()
+    let matched = Vec.new()
+    for name in names {
+        if prefix.len() > 0 && !name.starts_with(prefix) {
+            continue
+        }
+        if marker.len() > 0 && !str_gt(name, marker) {
+            continue
+        }
+        matched.push(name.clone())
+    }
+    let next_marker = ""
+    let limit = if maxresults == 0 || maxresults >= matched.len() { matched.len() } else { maxresults }
+    for i in 0..limit {
+        let name = matched[i]
+        if acc.shares.get_view_str(name) is .Some(sh) {
+            out.push(make_share_info(name, sh.metadata, sh.quota, sh.access_tier, sh.etag, sh.modified_ns))
+        }
+    }
+    if limit < matched.len() && limit > 0 {
+        next_marker = matched[limit - 1].clone()
+    }
+    s.accounts.insert(account.clone(), acc)
+    ShareListing { items: out, next_marker: next_marker }
+}
+
+pub fn Store.share_usage(mut s: Store, account: str, name: str) -> u64 fails { ApiError } {
+    let acc = match s.accounts.remove(account) {
+        .Some(a) => a,
+        .None => fail not_found_share(),
+    }
+    let sh = match acc.shares.remove(name) {
+        .Some(v) => v,
+        .None => {
+            s.accounts.insert(account.clone(), acc)
+            fail not_found_share()
+        },
+    }
+    let total: u64 = 0
+    for f in sh.files.values_view() {
+        total += f.data.len()
+    }
+    acc.shares.insert(name.clone(), sh)
+    s.accounts.insert(account.clone(), acc)
+    total
+}
+
+pub fn parent_dir_id(acc: AccountNode, share_name: str, parent: str) -> str {
+    if parent.len() == 0 {
+        return "0x0"
+    }
+    if acc.shares.get_view_str(share_name) is .Some(sh) {
+        if sh.dirs.get_view_str(parent) is .Some(d) {
+            return d.file_id.clone()
+        }
+    }
+    "0x0"
+}
+
+pub fn Store.create_dir(mut s: Store, account: str, share: str, path: str, metadata: Vec<Meta>, now_ns: i64) -> DirInfo fails { ApiError } {
+    if path.len() == 0 {
+        fail bad_request("A directory path is required.")
+    }
+    let acc = match s.accounts.remove(account) {
+        .Some(a) => a,
+        .None => fail not_found_share(),
+    }
+    let sh = match acc.shares.remove(share) {
+        .Some(v) => v,
+        .None => {
+            s.accounts.insert(account.clone(), acc)
+            fail not_found_share()
+        },
+    }
+    let parent = parent_of(path)
+    let parent_id = if parent.len() > 0 {
+        match sh.dirs.get_view_str(parent) {
+            .Some(d) => d.file_id.clone(),
+            .None => {
+                acc.shares.insert(share.clone(), sh)
+                s.accounts.insert(account.clone(), acc)
+                fail not_found_parent()
+            },
+        }
+    } else {
+        "0x0"
+    }
+    if sh.dirs.contains(path) || sh.files.contains(path) {
+        acc.shares.insert(share.clone(), sh)
+        s.accounts.insert(account.clone(), acc)
+        fail exists_error("ResourceAlreadyExists", "The specified resource already exists.")
+    }
+    let etag = s.next_etag()
+    let id = s.next_id()
+    let node = DirNode {
+        metadata: metadata.clone(),
+        etag: etag,
+        modified_ns: now_ns,
+        creation_ns: now_ns,
+        file_id: id,
+        parent_id: parent_id,
+        attributes: "Directory",
+    }
+    let info = make_dir_info(path, DirNode {
+        metadata: copy_metas(node.metadata),
+        etag: node.etag.clone(),
+        modified_ns: node.modified_ns,
+        creation_ns: node.creation_ns,
+        file_id: node.file_id.clone(),
+        parent_id: node.parent_id.clone(),
+        attributes: node.attributes.clone(),
+    })
+    sh.dirs.insert(path.clone(), node)
+    acc.shares.insert(share.clone(), sh)
+    s.accounts.insert(account.clone(), acc)
+    info
+}
+
+pub fn Store.dir_exists(mut s: Store, account: str, share: str, path: str) -> bool {
+    if path.len() == 0 {
+        return s.accounts.get_view_str(account) is .Some(acc)
+            && if acc.shares.get_view_str(share) is .Some(sh) { true } else { false }
+    }
+    let acc_opt = s.accounts.remove(account)
+    if acc_opt is .None {
+        return false
+    }
+    let acc = acc_opt.unwrap_or(AccountNode.new())
+    let sh_opt = acc.shares.remove(share)
+    if sh_opt is .None {
+        s.accounts.insert(account.clone(), acc)
+        return false
+    }
+    let sh = sh_opt.unwrap_or(ShareNode.new(mut s, Vec.new(), 5120, "TransactionOptimized", 0))
+    let exists = sh.dirs.contains(path)
+    acc.shares.insert(share.clone(), sh)
+    s.accounts.insert(account.clone(), acc)
+    exists
+}
+
+pub fn Store.get_dir(mut s: Store, account: str, share: str, path: str) -> DirInfo fails { ApiError } {
+    let acc = match s.accounts.remove(account) {
+        .Some(a) => a,
+        .None => fail not_found_share(),
+    }
+    let sh = match acc.shares.remove(share) {
+        .Some(v) => v,
+        .None => {
+            s.accounts.insert(account.clone(), acc)
+            fail not_found_share()
+        },
+    }
+    if path.len() == 0 {
+        let info = DirInfo {
+            path: "",
+            metadata: Vec.new(),
+            etag: sh.etag.clone(),
+            modified_ns: sh.modified_ns,
+            creation_ns: sh.creation_ns,
+            file_id: "0x1",
+            parent_id: "0x0",
+            attributes: "Directory",
+        }
+        acc.shares.insert(share.clone(), sh)
+        s.accounts.insert(account.clone(), acc)
+        return info
+    }
+    let info = match sh.dirs.remove(path) {
+        .Some(d) => {
+            let out = make_dir_info(path, DirNode {
+                metadata: copy_metas(d.metadata),
+                etag: d.etag.clone(),
+                modified_ns: d.modified_ns,
+                creation_ns: d.creation_ns,
+                file_id: d.file_id.clone(),
+                parent_id: d.parent_id.clone(),
+                attributes: d.attributes.clone(),
+            })
+            sh.dirs.insert(path.clone(), d)
+            out
+        },
+        .None => {
+            acc.shares.insert(share.clone(), sh)
+            s.accounts.insert(account.clone(), acc)
+            fail not_found_file()
+        },
+    }
+    acc.shares.insert(share.clone(), sh)
+    s.accounts.insert(account.clone(), acc)
+    info
+}
+
+pub fn Store.delete_dir(mut s: Store, account: str, share: str, path: str) fails { ApiError } {
+    if path.len() == 0 {
+        fail bad_request("The share root directory cannot be deleted.")
+    }
+    let acc = match s.accounts.remove(account) {
+        .Some(a) => a,
+        .None => fail not_found_share(),
+    }
+    let sh = match acc.shares.remove(share) {
+        .Some(v) => v,
+        .None => {
+            s.accounts.insert(account.clone(), acc)
+            fail not_found_share()
+        },
+    }
+    if !sh.dirs.contains(path) {
+        acc.shares.insert(share.clone(), sh)
+        s.accounts.insert(account.clone(), acc)
+        fail not_found_file()
+    }
+    let pfx = path.clone()
+    pfx.push("/")
+    for k in sh.dirs.keys_view() {
+        if k.starts_with(pfx) {
+            acc.shares.insert(share.clone(), sh)
+            s.accounts.insert(account.clone(), acc)
+            fail exists_error("DirectoryNotEmpty", "The specified directory is not empty.")
+        }
+    }
+    for k in sh.files.keys_view() {
+        if k.starts_with(pfx) {
+            acc.shares.insert(share.clone(), sh)
+            s.accounts.insert(account.clone(), acc)
+            fail exists_error("DirectoryNotEmpty", "The specified directory is not empty.")
+        }
+    }
+    let _ = sh.dirs.remove(path)
+    acc.shares.insert(share.clone(), sh)
+    s.accounts.insert(account.clone(), acc)
+    ()
+}
+
+pub fn Store.set_dir_metadata(mut s: Store, account: str, share: str, path: str, metadata: Vec<Meta>, now_ns: i64) -> DirInfo fails { ApiError } {
+    let acc = match s.accounts.remove(account) {
+        .Some(a) => a,
+        .None => fail not_found_share(),
+    }
+    let sh = match acc.shares.remove(share) {
+        .Some(v) => v,
+        .None => {
+            s.accounts.insert(account.clone(), acc)
+            fail not_found_share()
+        },
+    }
+    let dir = match sh.dirs.remove(path) {
+        .Some(v) => v,
+        .None => {
+            acc.shares.insert(share.clone(), sh)
+            s.accounts.insert(account.clone(), acc)
+            fail not_found_file()
+        },
+    }
+    let etag = s.next_etag()
+    dir.metadata = metadata.clone()
+    dir.etag = etag
+    dir.modified_ns = now_ns
+    let info = make_dir_info(path, DirNode {
+        metadata: copy_metas(dir.metadata),
+        etag: dir.etag.clone(),
+        modified_ns: dir.modified_ns,
+        creation_ns: dir.creation_ns,
+        file_id: dir.file_id.clone(),
+        parent_id: dir.parent_id.clone(),
+        attributes: dir.attributes.clone(),
+    })
+    sh.dirs.insert(path.clone(), dir)
+    acc.shares.insert(share.clone(), sh)
+    s.accounts.insert(account.clone(), acc)
+    info
+}
+
+pub fn Store.set_dir_properties(mut s: Store, account: str, share: str, path: str, attributes: Option<str>, now_ns: i64) -> DirInfo fails { ApiError } {
+    let acc = match s.accounts.remove(account) {
+        .Some(a) => a,
+        .None => fail not_found_share(),
+    }
+    let sh = match acc.shares.remove(share) {
+        .Some(v) => v,
+        .None => {
+            s.accounts.insert(account.clone(), acc)
+            fail not_found_share()
+        },
+    }
+    let dir = match sh.dirs.remove(path) {
+        .Some(v) => v,
+        .None => {
+            acc.shares.insert(share.clone(), sh)
+            s.accounts.insert(account.clone(), acc)
+            fail not_found_file()
+        },
+    }
+    if attributes is .Some(v) {
+        if !std.text.eq_ignore_ascii_case(v, "preserve") {
+            dir.attributes = v.clone()
+        }
+    }
+    let etag = s.next_etag()
+    dir.etag = etag
+    dir.modified_ns = now_ns
+    let info = make_dir_info(path, DirNode {
+        metadata: copy_metas(dir.metadata),
+        etag: dir.etag.clone(),
+        modified_ns: dir.modified_ns,
+        creation_ns: dir.creation_ns,
+        file_id: dir.file_id.clone(),
+        parent_id: dir.parent_id.clone(),
+        attributes: dir.attributes.clone(),
+    })
+    sh.dirs.insert(path.clone(), dir)
+    acc.shares.insert(share.clone(), sh)
+    s.accounts.insert(account.clone(), acc)
+    info
+}
+
+pub fn item_lt(a: ListItem, b: ListItem) -> bool {
+    std.text.cmp(a.name, b.name) is .Less
+}
+
+pub fn sort_items(mut xs: Vec<ListItem>) {
+    let n = xs.len()
+    for i in 1..n {
+        let j = i
+        while j > 0 {
+            if item_lt(xs[j], xs[j - 1]) {
+                let left = xs[j - 1].clone()
+                let right = xs[j].clone()
+                xs[j - 1] = right
+                xs[j] = left
+                j -= 1
+            } else {
+                break
+            }
+        }
+    }
+}
+
+pub fn Store.list_dir(mut s: Store, account: str, share: str, path: str, prefix: str, marker: str, maxresults: u64) -> DirListing fails { ApiError } {
+    let out = Vec.new()
+    let acc = match s.accounts.remove(account) {
+        .Some(a) => a,
+        .None => fail not_found_share(),
+    }
+    let sh = match acc.shares.remove(share) {
+        .Some(v) => v,
+        .None => {
+            s.accounts.insert(account.clone(), acc)
+            fail not_found_share()
+        },
+    }
+    if path.len() > 0 && !sh.dirs.contains(path) {
+        acc.shares.insert(share.clone(), sh)
+        s.accounts.insert(account.clone(), acc)
+        fail not_found_file()
+    }
+    let all = Vec.new()
+    for k in sh.dirs.keys_view() {
+        if parent_of(k) == path {
+            let name = base_name(k)
+            if prefix.len() == 0 || name.starts_with(prefix) {
+                if sh.dirs.get_view_str(k) is .Some(d) {
+                    all.push(ListItem {
+                        name: name,
+                        is_dir: true,
+                        metadata: copy_metas(d.metadata),
+                        etag: d.etag.clone(),
+                        modified_ns: d.modified_ns,
+                        creation_ns: d.creation_ns,
+                        content_length: 0,
+                        file_id: d.file_id.clone(),
+                        parent_id: d.parent_id.clone(),
+                        attributes: d.attributes.clone(),
+                    })
+                }
+            }
+        }
+    }
+    for k in sh.files.keys_view() {
+        if parent_of(k) == path {
+            let name = base_name(k)
+            if prefix.len() == 0 || name.starts_with(prefix) {
+                if sh.files.get_view_str(k) is .Some(f) {
+                    all.push(ListItem {
+                        name: name,
+                        is_dir: false,
+                        metadata: copy_metas(f.metadata),
+                        etag: f.etag.clone(),
+                        modified_ns: f.modified_ns,
+                        creation_ns: f.creation_ns,
+                        content_length: f.data.len(),
+                        file_id: f.file_id.clone(),
+                        parent_id: f.parent_id.clone(),
+                        attributes: f.attributes.clone(),
+                    })
+                }
+            }
+        }
+    }
+    sort_items(mut all)
+    let matched = Vec.new()
+    for it in move all {
+        if marker.len() > 0 && !str_gt(it.name, marker) {
+            continue
+        }
+        matched.push(it)
+    }
+    let next_marker = ""
+    let limit = if maxresults == 0 || maxresults >= matched.len() { matched.len() } else { maxresults }
+    for i in 0..limit {
+        out.push(ListItem {
+            name: matched[i].name.clone(),
+            is_dir: matched[i].is_dir,
+            metadata: copy_metas(matched[i].metadata),
+            etag: matched[i].etag.clone(),
+            modified_ns: matched[i].modified_ns,
+            creation_ns: matched[i].creation_ns,
+            content_length: matched[i].content_length,
+            file_id: matched[i].file_id.clone(),
+            parent_id: matched[i].parent_id.clone(),
+            attributes: matched[i].attributes.clone(),
+        })
+    }
+    if limit < matched.len() && limit > 0 {
+        next_marker = matched[limit - 1].name.clone()
+    }
+    acc.shares.insert(share.clone(), sh)
+    s.accounts.insert(account.clone(), acc)
+    DirListing { items: out, next_marker: next_marker }
+}
+
+pub fn Store.create_file(
+    mut s: Store,
+    account: str,
+    share: str,
+    path: str,
+    size: u64,
+    metadata: Vec<Meta>,
+    content_type: str,
+    content_encoding: str,
+    content_language: str,
+    content_disposition: str,
+    cache_control: str,
+    content_md5: str,
+    attributes: str,
+    initial: [u8],
+    now_ns: i64,
+) -> FileInfo fails { ApiError } {
+    if path.len() == 0 {
+        fail bad_request("A file path is required.")
+    }
+    let acc = match s.accounts.remove(account) {
+        .Some(a) => a,
+        .None => fail not_found_share(),
+    }
+    let sh = match acc.shares.remove(share) {
+        .Some(v) => v,
+        .None => {
+            s.accounts.insert(account.clone(), acc)
+            fail not_found_share()
+        },
+    }
+    let parent = parent_of(path)
+    let parent_id = if parent.len() > 0 {
+        match sh.dirs.get_view_str(parent) {
+            .Some(d) => d.file_id.clone(),
+            .None => {
+                acc.shares.insert(share.clone(), sh)
+                s.accounts.insert(account.clone(), acc)
+                fail not_found_parent()
+            },
+        }
+    } else {
+        "0x0"
+    }
+    if sh.dirs.contains(path) {
+        acc.shares.insert(share.clone(), sh)
+        s.accounts.insert(account.clone(), acc)
+        fail exists_error("ResourceTypeMismatch", "A directory with the same name already exists.")
+    }
+    let _ = sh.files.remove(path)
+    let etag = s.next_etag()
+    let id = s.next_id()
+    let data = Vec.filled(size, 0u8)
+    let ranges = Vec.new()
+    if initial.len() > 0 && size > 0 {
+        let n = if initial.len() < size { initial.len() } else { size }
+        for i in 0..n {
+            data[i] = initial[i]
+        }
+        if n > 0 {
+            ranges.push(ByteRange { start: 0, end: n - 1 })
+        }
+    }
+    let node = FileNode {
+        metadata: metadata.clone(),
+        data: data,
+        ranges: ranges,
+        etag: etag,
+        modified_ns: now_ns,
+        creation_ns: now_ns,
+        content_type: content_type.clone(),
+        content_encoding: content_encoding.clone(),
+        content_language: content_language.clone(),
+        content_disposition: content_disposition.clone(),
+        cache_control: cache_control.clone(),
+        content_md5: content_md5.clone(),
+        file_id: id,
+        parent_id: parent_id,
+        attributes: attributes.clone(),
+    }
+    let info = FileInfo {
+        path: path.clone(),
+        metadata: copy_metas(node.metadata),
+        etag: node.etag.clone(),
+        modified_ns: node.modified_ns,
+        creation_ns: node.creation_ns,
+        content_length: size,
+        content_type: node.content_type.clone(),
+        content_encoding: node.content_encoding.clone(),
+        content_language: node.content_language.clone(),
+        content_disposition: node.content_disposition.clone(),
+        cache_control: node.cache_control.clone(),
+        content_md5: node.content_md5.clone(),
+        file_id: node.file_id.clone(),
+        parent_id: node.parent_id.clone(),
+        attributes: node.attributes.clone(),
+        ranges: copy_ranges(node.ranges),
+    }
+    sh.files.insert(path.clone(), node)
+    acc.shares.insert(share.clone(), sh)
+    s.accounts.insert(account.clone(), acc)
+    info
+}
+
+pub fn Store.get_file_info(mut s: Store, account: str, share: str, path: str) -> FileInfo fails { ApiError } {
+    let acc = match s.accounts.remove(account) {
+        .Some(a) => a,
+        .None => fail not_found_share(),
+    }
+    let sh = match acc.shares.remove(share) {
+        .Some(v) => v,
+        .None => {
+            s.accounts.insert(account.clone(), acc)
+            fail not_found_share()
+        },
+    }
+    let f = match sh.files.remove(path) {
+        .Some(v) => v,
+        .None => {
+            acc.shares.insert(share.clone(), sh)
+            s.accounts.insert(account.clone(), acc)
+            fail not_found_file()
+        },
+    }
+    let info = FileInfo {
+        path: path.clone(),
+        metadata: copy_metas(f.metadata),
+        etag: f.etag.clone(),
+        modified_ns: f.modified_ns,
+        creation_ns: f.creation_ns,
+        content_length: f.data.len(),
+        content_type: f.content_type.clone(),
+        content_encoding: f.content_encoding.clone(),
+        content_language: f.content_language.clone(),
+        content_disposition: f.content_disposition.clone(),
+        cache_control: f.cache_control.clone(),
+        content_md5: f.content_md5.clone(),
+        file_id: f.file_id.clone(),
+        parent_id: f.parent_id.clone(),
+        attributes: f.attributes.clone(),
+        ranges: copy_ranges(f.ranges),
+    }
+    sh.files.insert(path.clone(), f)
+    acc.shares.insert(share.clone(), sh)
+    s.accounts.insert(account.clone(), acc)
+    info
+}
+
+pub fn Store.delete_file(mut s: Store, account: str, share: str, path: str) fails { ApiError } {
+    let acc = match s.accounts.remove(account) {
+        .Some(a) => a,
+        .None => fail not_found_share(),
+    }
+    let sh = match acc.shares.remove(share) {
+        .Some(v) => v,
+        .None => {
+            s.accounts.insert(account.clone(), acc)
+            fail not_found_share()
+        },
+    }
+    if sh.files.remove(path) is .None {
+        acc.shares.insert(share.clone(), sh)
+        s.accounts.insert(account.clone(), acc)
+        fail not_found_file()
+    }
+    acc.shares.insert(share.clone(), sh)
+    s.accounts.insert(account.clone(), acc)
+    ()
+}
+
+fn make_file_info_from_node(path: str, f: FileNode) -> FileInfo {
+    FileInfo {
+        path: path.clone(),
+        metadata: copy_metas(f.metadata),
+        etag: f.etag.clone(),
+        modified_ns: f.modified_ns,
+        creation_ns: f.creation_ns,
+        content_length: f.data.len(),
+        content_type: f.content_type.clone(),
+        content_encoding: f.content_encoding.clone(),
+        content_language: f.content_language.clone(),
+        content_disposition: f.content_disposition.clone(),
+        cache_control: f.cache_control.clone(),
+        content_md5: f.content_md5.clone(),
+        file_id: f.file_id.clone(),
+        parent_id: f.parent_id.clone(),
+        attributes: f.attributes.clone(),
+        ranges: copy_ranges(f.ranges),
+    }
+}
+
+pub fn Store.read_file(mut s: Store, account: str, share: str, path: str, range: Option<RangeSpec>) -> ReadResult fails { ApiError } {
+    let acc = match s.accounts.remove(account) {
+        .Some(a) => a,
+        .None => fail not_found_share(),
+    }
+    let sh = match acc.shares.remove(share) {
+        .Some(v) => v,
+        .None => {
+            s.accounts.insert(account.clone(), acc)
+            fail not_found_share()
+        },
+    }
+    let f = match sh.files.remove(path) {
+        .Some(v) => v,
+        .None => {
+            acc.shares.insert(share.clone(), sh)
+            s.accounts.insert(account.clone(), acc)
+            fail not_found_file()
+        },
+    }
+    let total = f.data.len()
+    let body = std.bytes.Bytes.with_capacity(total)
+    let content_range = ""
+    let partial = false
+    if range is .Some(spec) {
+        if total == 0 {
+            sh.files.insert(path.clone(), f)
+            acc.shares.insert(share.clone(), sh)
+            s.accounts.insert(account.clone(), acc)
+            fail invalid_range()
+        }
+        let start: u64 = 0
+        let end: u64 = total - 1
+        if !spec.has_start {
+            let n = if spec.end > total { total } else { spec.end }
+            if n == 0 {
+                sh.files.insert(path.clone(), f)
+                acc.shares.insert(share.clone(), sh)
+                s.accounts.insert(account.clone(), acc)
+                fail invalid_range()
+            }
+            start = total - n
+            end = total - 1
+        } else {
+            if spec.start >= total {
+                sh.files.insert(path.clone(), f)
+                acc.shares.insert(share.clone(), sh)
+                s.accounts.insert(account.clone(), acc)
+                fail invalid_range()
+            }
+            start = spec.start
+            if spec.has_end && spec.end < end {
+                end = spec.end
+            }
+            if end < start {
+                sh.files.insert(path.clone(), f)
+                acc.shares.insert(share.clone(), sh)
+                s.accounts.insert(account.clone(), acc)
+                fail invalid_range()
+            }
+        }
+        for i in start..=end {
+            body.push_byte(f.data[i])
+        }
+        content_range = "bytes ${start}-${end}/${total}"
+        partial = true
+    } else {
+        for i in 0..total {
+            body.push_byte(f.data[i])
+        }
+    }
+    let info = make_file_info_from_node(path, FileNode {
+        metadata: copy_metas(f.metadata),
+        data: Vec.new(),
+        ranges: copy_ranges(f.ranges),
+        etag: f.etag.clone(),
+        modified_ns: f.modified_ns,
+        creation_ns: f.creation_ns,
+        content_type: f.content_type.clone(),
+        content_encoding: f.content_encoding.clone(),
+        content_language: f.content_language.clone(),
+        content_disposition: f.content_disposition.clone(),
+        cache_control: f.cache_control.clone(),
+        content_md5: f.content_md5.clone(),
+        file_id: f.file_id.clone(),
+        parent_id: f.parent_id.clone(),
+        attributes: f.attributes.clone(),
+    })
+    // content_length in info must reflect real file size (data is empty in the info copy).
+    let real_info = FileInfo {
+        path: info.path,
+        metadata: info.metadata,
+        etag: info.etag,
+        modified_ns: info.modified_ns,
+        creation_ns: info.creation_ns,
+        content_length: total,
+        content_type: info.content_type,
+        content_encoding: info.content_encoding,
+        content_language: info.content_language,
+        content_disposition: info.content_disposition,
+        cache_control: info.cache_control,
+        content_md5: info.content_md5,
+        file_id: info.file_id,
+        parent_id: info.parent_id,
+        attributes: info.attributes,
+        ranges: info.ranges,
+    }
+    sh.files.insert(path.clone(), f)
+    acc.shares.insert(share.clone(), sh)
+    s.accounts.insert(account.clone(), acc)
+    ReadResult { info: real_info, body: body, content_range: content_range, partial: partial }
+}
+
+pub fn sort_ranges(mut xs: Vec<ByteRange>) {
+    let n = xs.len()
+    for i in 1..n {
+        let j = i
+        while j > 0 {
+            if xs[j].start < xs[j - 1].start || (xs[j].start == xs[j - 1].start && xs[j].end < xs[j - 1].end) {
+                let left = xs[j - 1]
+                let right = xs[j]
+                xs[j - 1] = right
+                xs[j] = left
+                j -= 1
+            } else {
+                break
+            }
+        }
+    }
+}
+
+pub fn merge_ranges(ranges: Vec<ByteRange>, start: u64, end: u64) -> Vec<ByteRange> {
+    let all = copy_ranges(ranges)
+    all.push(ByteRange { start: start, end: end })
+    sort_ranges(mut all)
+    let out = Vec.new()
+    for i in 0..all.len() {
+        if out.len() == 0 {
+            out.push(ByteRange { start: all[i].start, end: all[i].end })
+        } else {
+            let last = out.len() - 1
+            if all[i].start <= out[last].end + 1 {
+                if all[i].end > out[last].end {
+                    out[last].end = all[i].end
+                }
+            } else {
+                out.push(ByteRange { start: all[i].start, end: all[i].end })
+            }
+        }
+    }
+    out
+}
+
+pub fn subtract_range(ranges: Vec<ByteRange>, start: u64, end: u64) -> Vec<ByteRange> {
+    let out = Vec.new()
+    for i in 0..ranges.len() {
+        let r = ranges[i]
+        if r.end < start || r.start > end {
+            out.push(ByteRange { start: r.start, end: r.end })
+        } else {
+            if r.start < start {
+                out.push(ByteRange { start: r.start, end: start - 1 })
+            }
+            if r.end > end {
+                out.push(ByteRange { start: end + 1, end: r.end })
+            }
+        }
+    }
+    out
+}
+
+pub fn Store.update_range(
+    mut s: Store,
+    account: str,
+    share: str,
+    path: str,
+    start: u64,
+    end: u64,
+    body: [u8],
+    clear: bool,
+    now_ns: i64,
+) -> FileInfo fails { ApiError } {
+    let acc = match s.accounts.remove(account) {
+        .Some(a) => a,
+        .None => fail not_found_share(),
+    }
+    let sh = match acc.shares.remove(share) {
+        .Some(v) => v,
+        .None => {
+            s.accounts.insert(account.clone(), acc)
+            fail not_found_share()
+        },
+    }
+    let f = match sh.files.remove(path) {
+        .Some(v) => v,
+        .None => {
+            acc.shares.insert(share.clone(), sh)
+            s.accounts.insert(account.clone(), acc)
+            fail not_found_file()
+        },
+    }
+    let total = f.data.len()
+    if total == 0 || end >= total || end < start {
+        sh.files.insert(path.clone(), f)
+        acc.shares.insert(share.clone(), sh)
+        s.accounts.insert(account.clone(), acc)
+        fail invalid_range()
+    }
+    if clear {
+        for i in start..=end {
+            f.data[i] = 0u8
+        }
+        f.ranges = subtract_range(f.ranges, start, end)
+    } else {
+        if body.len() != end - start + 1 {
+            sh.files.insert(path.clone(), f)
+            acc.shares.insert(share.clone(), sh)
+            s.accounts.insert(account.clone(), acc)
+            fail bad_request("The uploaded range length does not match the range header.")
+        }
+        for i in 0..body.len() {
+            f.data[start + i] = body[i]
+        }
+        f.ranges = merge_ranges(f.ranges, start, end)
+    }
+    let etag = s.next_etag()
+    f.etag = etag
+    f.modified_ns = now_ns
+    let info = make_file_info_from_node(path, FileNode {
+        metadata: copy_metas(f.metadata),
+        data: Vec.new(),
+        ranges: copy_ranges(f.ranges),
+        etag: f.etag.clone(),
+        modified_ns: f.modified_ns,
+        creation_ns: f.creation_ns,
+        content_type: f.content_type.clone(),
+        content_encoding: f.content_encoding.clone(),
+        content_language: f.content_language.clone(),
+        content_disposition: f.content_disposition.clone(),
+        cache_control: f.cache_control.clone(),
+        content_md5: f.content_md5.clone(),
+        file_id: f.file_id.clone(),
+        parent_id: f.parent_id.clone(),
+        attributes: f.attributes.clone(),
+    })
+    let real_info = FileInfo {
+        path: info.path,
+        metadata: info.metadata,
+        etag: info.etag,
+        modified_ns: info.modified_ns,
+        creation_ns: info.creation_ns,
+        content_length: total,
+        content_type: info.content_type,
+        content_encoding: info.content_encoding,
+        content_language: info.content_language,
+        content_disposition: info.content_disposition,
+        cache_control: info.cache_control,
+        content_md5: info.content_md5,
+        file_id: info.file_id,
+        parent_id: info.parent_id,
+        attributes: info.attributes,
+        ranges: info.ranges,
+    }
+    sh.files.insert(path.clone(), f)
+    acc.shares.insert(share.clone(), sh)
+    s.accounts.insert(account.clone(), acc)
+    real_info
+}
+
+pub fn Store.set_file_metadata(mut s: Store, account: str, share: str, path: str, metadata: Vec<Meta>, now_ns: i64) -> FileInfo fails { ApiError } {
+    let acc = match s.accounts.remove(account) {
+        .Some(a) => a,
+        .None => fail not_found_share(),
+    }
+    let sh = match acc.shares.remove(share) {
+        .Some(v) => v,
+        .None => {
+            s.accounts.insert(account.clone(), acc)
+            fail not_found_share()
+        },
+    }
+    let f = match sh.files.remove(path) {
+        .Some(v) => v,
+        .None => {
+            acc.shares.insert(share.clone(), sh)
+            s.accounts.insert(account.clone(), acc)
+            fail not_found_file()
+        },
+    }
+    let etag = s.next_etag()
+    f.metadata = metadata.clone()
+    f.etag = etag
+    f.modified_ns = now_ns
+    let info = make_file_info_from_node(path, FileNode {
+        metadata: copy_metas(f.metadata),
+        data: Vec.new(),
+        ranges: copy_ranges(f.ranges),
+        etag: f.etag.clone(),
+        modified_ns: f.modified_ns,
+        creation_ns: f.creation_ns,
+        content_type: f.content_type.clone(),
+        content_encoding: f.content_encoding.clone(),
+        content_language: f.content_language.clone(),
+        content_disposition: f.content_disposition.clone(),
+        cache_control: f.cache_control.clone(),
+        content_md5: f.content_md5.clone(),
+        file_id: f.file_id.clone(),
+        parent_id: f.parent_id.clone(),
+        attributes: f.attributes.clone(),
+    })
+    let real_info = FileInfo {
+        path: info.path,
+        metadata: info.metadata,
+        etag: info.etag,
+        modified_ns: info.modified_ns,
+        creation_ns: info.creation_ns,
+        content_length: f.data.len(),
+        content_type: info.content_type,
+        content_encoding: info.content_encoding,
+        content_language: info.content_language,
+        content_disposition: info.content_disposition,
+        cache_control: info.cache_control,
+        content_md5: info.content_md5,
+        file_id: info.file_id,
+        parent_id: info.parent_id,
+        attributes: info.attributes,
+        ranges: info.ranges,
+    }
+    sh.files.insert(path.clone(), f)
+    acc.shares.insert(share.clone(), sh)
+    s.accounts.insert(account.clone(), acc)
+    real_info
+}
+
+pub fn Store.set_file_properties(mut s: Store, account: str, share: str, path: str, upd: FileUpdate, now_ns: i64) -> FileInfo fails { ApiError } {
+    let acc = match s.accounts.remove(account) {
+        .Some(a) => a,
+        .None => fail not_found_share(),
+    }
+    let sh = match acc.shares.remove(share) {
+        .Some(v) => v,
+        .None => {
+            s.accounts.insert(account.clone(), acc)
+            fail not_found_share()
+        },
+    }
+    let f = match sh.files.remove(path) {
+        .Some(v) => v,
+        .None => {
+            acc.shares.insert(share.clone(), sh)
+            s.accounts.insert(account.clone(), acc)
+            fail not_found_file()
+        },
+    }
+    if upd.has_resize {
+        let old_len = f.data.len()
+        if upd.new_size < old_len {
+            f.data.truncate(upd.new_size)
+            // Ranges above the new end are no longer valid.
+            let kept = Vec.new()
+            for i in 0..f.ranges.len() {
+                let r = f.ranges[i]
+                if r.start < upd.new_size {
+                    let e = if r.end >= upd.new_size { upd.new_size - 1 } else { r.end }
+                    kept.push(ByteRange { start: r.start, end: e })
+                }
+            }
+            f.ranges = kept
+        } else if upd.new_size > old_len {
+            for _ in old_len..upd.new_size {
+                f.data.push(0u8)
+            }
+        }
+    }
+    let any_content = upd.has_content_type || upd.has_content_encoding || upd.has_content_language
+        || upd.has_content_disposition || upd.has_cache_control || upd.has_content_md5
+    if any_content {
+        f.content_type = if upd.has_content_type { upd.content_type.clone() } else { "" }
+        f.content_encoding = if upd.has_content_encoding { upd.content_encoding.clone() } else { "" }
+        f.content_language = if upd.has_content_language { upd.content_language.clone() } else { "" }
+        f.content_disposition = if upd.has_content_disposition { upd.content_disposition.clone() } else { "" }
+        f.cache_control = if upd.has_cache_control { upd.cache_control.clone() } else { "" }
+        f.content_md5 = if upd.has_content_md5 { upd.content_md5.clone() } else { "" }
+    }
+    if upd.has_attributes && !std.text.eq_ignore_ascii_case(upd.attributes, "preserve") {
+        f.attributes = upd.attributes.clone()
+    }
+    let etag = s.next_etag()
+    f.etag = etag
+    f.modified_ns = now_ns
+    let info = make_file_info_from_node(path, FileNode {
+        metadata: copy_metas(f.metadata),
+        data: Vec.new(),
+        ranges: copy_ranges(f.ranges),
+        etag: f.etag.clone(),
+        modified_ns: f.modified_ns,
+        creation_ns: f.creation_ns,
+        content_type: f.content_type.clone(),
+        content_encoding: f.content_encoding.clone(),
+        content_language: f.content_language.clone(),
+        content_disposition: f.content_disposition.clone(),
+        cache_control: f.cache_control.clone(),
+        content_md5: f.content_md5.clone(),
+        file_id: f.file_id.clone(),
+        parent_id: f.parent_id.clone(),
+        attributes: f.attributes.clone(),
+    })
+    let real_info = FileInfo {
+        path: info.path,
+        metadata: info.metadata,
+        etag: info.etag,
+        modified_ns: info.modified_ns,
+        creation_ns: info.creation_ns,
+        content_length: f.data.len(),
+        content_type: info.content_type,
+        content_encoding: info.content_encoding,
+        content_language: info.content_language,
+        content_disposition: info.content_disposition,
+        cache_control: info.cache_control,
+        content_md5: info.content_md5,
+        file_id: info.file_id,
+        parent_id: info.parent_id,
+        attributes: info.attributes,
+        ranges: info.ranges,
+    }
+    sh.files.insert(path.clone(), f)
+    acc.shares.insert(share.clone(), sh)
+    s.accounts.insert(account.clone(), acc)
+    real_info
+}
+
+pub fn Store.list_ranges(mut s: Store, account: str, share: str, path: str, query: Option<RangeSpec>) -> Vec<ByteRange> fails { ApiError } {
+    let acc = match s.accounts.remove(account) {
+        .Some(a) => a,
+        .None => fail not_found_share(),
+    }
+    let sh = match acc.shares.remove(share) {
+        .Some(v) => v,
+        .None => {
+            s.accounts.insert(account.clone(), acc)
+            fail not_found_share()
+        },
+    }
+    let f = match sh.files.remove(path) {
+        .Some(v) => v,
+        .None => {
+            acc.shares.insert(share.clone(), sh)
+            s.accounts.insert(account.clone(), acc)
+            fail not_found_file()
+        },
+    }
+    let out = Vec.new()
+    for i in 0..f.ranges.len() {
+        let r = f.ranges[i]
+        if query is .Some(q) {
+            let total = f.data.len()
+            let qs = if !q.has_start { if q.end >= total { 0 } else { total - q.end } } else { q.start }
+            let qe = if q.has_start && q.has_end { if q.end >= total { total - 1 } else { q.end } } else { total - 1 }
+            if r.end < qs || r.start > qe {
+                continue
+            }
+            let s0 = if r.start < qs { qs } else { r.start }
+            let e0 = if r.end > qe { qe } else { r.end }
+            out.push(ByteRange { start: s0, end: e0 })
+        } else {
+            out.push(ByteRange { start: r.start, end: r.end })
+        }
+    }
+    sh.files.insert(path.clone(), f)
+    acc.shares.insert(share.clone(), sh)
+    s.accounts.insert(account.clone(), acc)
+    out
+}
