@@ -181,7 +181,7 @@ pub fn rfc3339_from_ns(ns: i64) -> str {
     out.push_byte(':')
     pad_digits(mut out, dt.time.second.to_u64(), 2)
     out.push_byte('.')
-    pad_digits(mut out, (dt.time.nanosecond.to_u64() / 1000000), 3)
+    pad_digits(mut out, (dt.time.nano.to_u64() / 1000000), 3)
     out.push_byte('Z')
     out.to_str() ?? ""
 }

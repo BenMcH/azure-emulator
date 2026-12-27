@@ -91,13 +91,15 @@ def test_abandon_requeues_message(client, suffix):
 def test_dead_letter_subqueue(client, suffix):
     queue = f"queue-dlq-{suffix}"
     with client.get_queue_sender(queue) as sender:
-        sender.send_messages(ServiceBusMessage("dead payload"))
+        sender.send_messages(ServiceBusMessage("dead payload", time_to_live=datetime.timedelta(seconds=2)))
 
     with client.get_queue_receiver(queue, max_wait_time=5) as receiver:
         got = receiver.receive_messages(max_message_count=1, max_wait_time=5)
         assert len(got) == 1
         receiver.dead_letter_message(got[0], reason="bad-message", error_description="invalid content")
 
+    # A dead-lettered message survives the original TTL.
+    time.sleep(2.1)
     # The original queue is empty after dead-lettering.
     with client.get_queue_receiver(queue, max_wait_time=1) as receiver:
         assert receiver.receive_messages(max_message_count=1, max_wait_time=1) == []

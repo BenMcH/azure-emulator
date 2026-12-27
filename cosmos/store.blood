@@ -78,6 +78,7 @@ pub struct Database {
 }
 
 pub struct Store {
+    next_expiry: i64,
     databases: Vec<Database>,
     seq: u64,
     etag_seq: u64,
@@ -90,7 +91,7 @@ pub struct ItemView {
 }
 
 pub fn Store.new() -> Store {
-    Store { databases: Vec.new(), seq: 0u64, etag_seq: 0u64 }
+    Store { next_expiry: 0, databases: Vec.new(), seq: 0u64, etag_seq: 0u64 }
 }
 
 fn next_seq(mut s: Store) -> u64 {
@@ -232,6 +233,12 @@ fn clone_container(c: Container) -> Container {
     for it in c.items {
         items.push(clone_item(it))
     }
+    let copy = container_metadata(c)
+    copy.items = items
+    copy
+}
+
+fn container_metadata(c: Container) -> Container {
     Container {
         id: c.id.clone(),
         rid: c.rid.clone(),
@@ -241,7 +248,7 @@ fn clone_container(c: Container) -> Container {
         props: jv_clone(c.props),
         pk_paths: clone_strings(c.pk_paths),
         default_ttl: c.default_ttl,
-        items: items,
+        items: Vec.new(),
     }
 }
 
@@ -625,30 +632,28 @@ pub fn delete_container(mut s: Store, db_id: str, coll_id: str) -> Option<str> f
     .Some(etag)
 }
 
+fn note_expiry(mut s: Store, deadline: i64) {
+    if deadline > 0 && (s.next_expiry == 0 || deadline < s.next_expiry) {
+        s.next_expiry = deadline
+    }
+}
+
 pub fn purge_expired(mut s: Store, now_ns: i64) {
-    let di: u64 = 0
-    while di < s.databases.len() {
-        let ci: u64 = 0
-        while ci < s.databases[di].containers.len() {
-            let c = s.databases[di].containers[ci]
-            let any = false
-            let kept = Vec.with_capacity(c.items.len())
-            let ii: u64 = 0
-            while ii < c.items.len() {
-                let it = c.items[ii]
-                if it.expires_ns > 0 && now_ns >= it.expires_ns {
-                    any = true
-                } else {
-                    kept.push(clone_item(it))
+    if s.next_expiry == 0 || now_ns < s.next_expiry { return }
+    s.next_expiry = 0
+    for db in mut s.databases {
+        for c in mut db.containers {
+            let old = std.mem.take(mut c.items)
+            for it in move old {
+                let deadline = it.expires_ns
+                if deadline == 0 || deadline > now_ns {
+                    if deadline > 0 && (s.next_expiry == 0 || deadline < s.next_expiry) {
+                        s.next_expiry = deadline
+                    }
+                    c.items.push(move it)
                 }
-                ii += 1
             }
-            if any {
-                s.databases[di].containers[ci].items = kept
-            }
-            ci += 1
         }
-        di += 1
     }
 }
 
@@ -787,7 +792,7 @@ pub fn create_or_upsert_item(
     }
     let doc = strip_item_system(jv_clone(body))
     // Need an owned copy of container metadata for pk/ttl computations.
-    let cmeta = clone_container(s.databases[ctx.0].containers[ctx.1])
+    let cmeta = container_metadata(s.databases[ctx.0].containers[ctx.1])
     let pk_key = compute_pk_key(cmeta, jv_clone(doc))
     if pk_header.len() > 0 {
         match pk_key_from_header(cmeta, pk_header) {
@@ -817,6 +822,7 @@ pub fn create_or_upsert_item(
     let etag = make_etag(mut s)
     let ts = now_secs(now_ns)
     let expires = compute_expiry(jv_clone(doc), cmeta, now_ns)
+    note_expiry(mut s, expires)
     let created = existing_idx.is_none()
     let item = Item {
         id: id,
@@ -866,7 +872,7 @@ pub fn replace_item(
         .None => fail err_invalid_id(),
     }
     let doc = strip_item_system(jv_clone(body))
-    let cmeta = clone_container(s.databases[ctx.0].containers[ctx.1])
+    let cmeta = container_metadata(s.databases[ctx.0].containers[ctx.1])
     let pk_key = compute_pk_key(cmeta, jv_clone(doc))
     if pk_header.len() > 0 {
         match pk_key_from_header(cmeta, pk_header) {
@@ -885,6 +891,7 @@ pub fn replace_item(
     let etag = make_etag(mut s)
     let ts = now_secs(now_ns)
     let expires = compute_expiry(jv_clone(doc), cmeta, now_ns)
+    note_expiry(mut s, expires)
     let updated = Item {
         id: id.clone(),
         pk_key: pk_key,
@@ -912,7 +919,7 @@ pub fn delete_item(
         .Some(x) => x,
         .None => fail err_not_found("The specified collection does not exist."),
     }
-    let cmeta = clone_container(s.databases[ctx.0].containers[ctx.1])
+    let cmeta = container_metadata(s.databases[ctx.0].containers[ctx.1])
     let pk_opt: Option<str> = if pk_header.len() > 0 {
         match pk_key_from_header(cmeta, pk_header) {
             .Some(k) => .Some(k),
@@ -924,21 +931,11 @@ pub fn delete_item(
         .None => fail err_not_found("Entity with the specified id does not exist in the system."),
     }
     let old_etag = s.databases[ctx.0].containers[ctx.1].items[idx].etag.clone()
-    if !check_etag_conditions(.Some(old_etag), if_match, if_none_match) {
+    if !check_etag_conditions(.Some(old_etag.clone()), if_match, if_none_match) {
         fail err_precondition("The specified precondition is not met.")
     }
-    let c = s.databases[ctx.0].containers[ctx.1]
-    let out = Vec.with_capacity(c.items.len() - 1)
-    let i: u64 = 0
-    while i < c.items.len() {
-        if i != idx {
-            out.push(clone_item(c.items[i]))
-        }
-        i += 1
-    }
-    let etag = c.items[idx].etag.clone()
-    s.databases[ctx.0].containers[ctx.1].items = out
-    etag
+    let _ = s.databases[ctx.0].containers[ctx.1].items.remove(idx) ?? { fail err_not_found("Item not found.") }
+    old_etag
 }
 
 pub fn patch_item(
@@ -956,7 +953,7 @@ pub fn patch_item(
         .Some(x) => x,
         .None => fail err_not_found("The specified collection does not exist."),
     }
-    let cmeta = clone_container(s.databases[ctx.0].containers[ctx.1])
+    let cmeta = container_metadata(s.databases[ctx.0].containers[ctx.1])
     let pk_opt: Option<str> = if pk_header.len() > 0 {
         match pk_key_from_header(cmeta, pk_header) {
             .Some(k) => .Some(k),
@@ -1084,6 +1081,7 @@ pub fn patch_item(
     let etag = make_etag(mut s)
     let ts = now_secs(now_ns)
     let expires = compute_expiry(jv_clone(work), cmeta, now_ns)
+    note_expiry(mut s, expires)
     let updated = Item {
         id: id.clone(),
         pk_key: new_pk,
@@ -1110,20 +1108,13 @@ pub fn delete_items_by_pk(mut s: Store, db_id: str, coll_id: str, pk_header: str
             .None => return false,
         }
     } else { .None }
-    let kept = Vec.new()
-    let i: u64 = 0
-    while i < c.items.len() {
-        let it = c.items[i]
-        let remove = match pk_filter {
-            .Some(k) => it.pk_key == k,
-            .None => false,
+    let .Some(key) = pk_filter else { return false }
+    let old = std.mem.take(mut s.databases[ctx.0].containers[ctx.1].items)
+    for it in move old {
+        if it.pk_key != key {
+            s.databases[ctx.0].containers[ctx.1].items.push(move it)
         }
-        if !remove {
-            kept.push(clone_item(it))
-        }
-        i += 1
     }
-    s.databases[ctx.0].containers[ctx.1].items = kept
     true
 }
 

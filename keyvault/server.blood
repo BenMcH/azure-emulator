@@ -537,3 +537,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Pol
         }
     }
 }
+
+pub fn Server.disabled() -> Server {
+    Server { store: Store.new(), ctx: 0, conns: Map.new() }
+}

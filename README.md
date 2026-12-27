@@ -26,6 +26,65 @@ the image contains a disposable TLS key, and some Azure behaviors are incomplete
 Service Bus uses plain AMQP. Key Vault currently supports secrets. This is an
 independent project with no Microsoft affiliation.
 
+## Configure a test project with Docker Compose
+
+Commit [emulator.conf](emulator.conf) next to [compose.yaml](compose.yaml).
+Compose mounts the file read-only. The Blood process reads it once at startup.
+This requires a build from this checkout. Release 0.1 predates file support.
+
+```sh
+./packaging/image.sh
+docker compose up -d
+# Run your tests here
+docker compose down
+```
+
+For a project that uses just Service Bus, Blob Storage and Cosmos, the entire
+configuration can be as small as this. Blob includes Data Lake Gen2.
+
+```ini
+SERVICES=servicebus,blob,cosmos
+SERVICEBUS_LOCK_MS=1500
+SERVICEBUS_SESSION_LOCK_MS=3000
+```
+
+For an existing Compose project, add a service like this and publish only the
+ports needed by tests running on the host.
+
+```yaml
+services:
+  emulator:
+    image: azure-emulator:local
+    environment:
+      AZURE_EMULATOR_CONFIG: /config/emulator.conf
+    volumes:
+      - ./emulator.conf:/config/emulator.conf:ro
+    ports:
+      - "127.0.0.1:5672:5672"
+      - "127.0.0.1:10000:10000"
+      - "127.0.0.1:28081:8081"
+```
+
+The last mapping exposes Cosmos on port 28081 on the host. Other containers use
+`http://emulator:8081`. If you change an internal listener port in the file,
+update the corresponding Compose target. Removing a listener does not remove a
+published port mapping from Compose.
+
+- Use unquoted `KEY=value` lines and full-line `#` comments. Unknown or duplicate
+  keys and invalid service names stop startup.
+- Container environment variables override the file, then built-in defaults
+  apply. Omitting `SERVICES` enables every listener. The endpoint table lists
+  the host and port keys. Certificate paths are relative to the process working
+  directory unless absolute. Mount custom certificates separately.
+- Recreate the container after edits with `docker compose up -d --force-recreate`.
+  This clears in-memory state. To use a different file with the supplied Compose
+  project, run `EMULATOR_CONFIG_FILE=./ci.conf docker compose up -d`.
+- Outside Docker, run `AZURE_EMULATOR_CONFIG=./emulator.conf ./azure-emulator`.
+
+For a runnable project with its own config, Compose file and Python SDK tests,
+see [examples/compose](examples/compose/README.md). Run it with
+`examples/compose/run.sh` after building the local image.
+
 ## Native SDK examples
 
 Follow an order from a signed blob through a storage queue to updated Table
@@ -122,6 +181,10 @@ Run `make -k test` to exercise all suites and continue after failures.
 Each suite runs in a separate Python process.
 
 ## Benchmarks
+
+See the [runtime review](docs/review.md) for the populated database comparison,
+tradeoffs and remaining optimization opportunities. Set `BENCH_ITEMS=500` to
+read the last of 500 documents instead of the default single document.
 
 After building the image, run `make setup && .venv/bin/python benchmarks/docker.py`.
 Actions also records results in each run summary. One local Linux run measured a

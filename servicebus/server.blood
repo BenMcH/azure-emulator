@@ -574,7 +574,7 @@ fn handle_mgmt_request(mut c: Conn, mut b: Broker, channel: u16, route: str, ent
             Option.Some(v) => val_text(v)
             Option.None => ""
         }
-        let exp = renew_session(mut b, entity, sid)
+        let exp = renew_session(mut b, entity, sid, c.id)
         if exp <= 0i64 {
             let resp = build_error_response(corr, 410, "The session lock has expired.", "com.microsoft:session-lock-lost")
             queue_response(mut c, channel, route, resp)
@@ -898,8 +898,18 @@ fn handle_disposition(mut c: Conn, mut b: Broker, channel: u16, fields: Vec<Val>
         }
         _ => {}
     }
-    let id = first
-    while id <= last {
+    // A disposition range can contain gaps. Only visit outstanding deliveries.
+    let ids = Vec.new<u64>()
+    if first == last {
+        ids.push(first)
+    } else {
+        for delivery in c.unsettled {
+            if delivery.channel == channel && delivery.delivery_id >= first && delivery.delivery_id <= last {
+                ids.push(delivery.delivery_id)
+            }
+        }
+    }
+    for id in ids {
         let lost = settle_one(mut c, mut b, channel, id, outcome, modified.clone())
         if !settled_in {
             let reply_state = if lost != "" {
@@ -913,8 +923,7 @@ fn handle_disposition(mut c: Conn, mut b: Broker, channel: u16, fields: Vec<Val>
             }
             send_disposition_reply(mut c, channel, id, reply_state)
         }
-        if id == last { break }
-        id = id + 1u64
+
     }
 }
 
@@ -1338,8 +1347,7 @@ fn process_conn_buffer(mut c: Conn, mut b: Broker) {
         let first = c.inbuf.view_of()
         if first[0] == 65u8 && first[1] == 77u8 && first[2] == 81u8 && first[3] == 80u8 {
             if c.inbuf.len() < 8u64 { break }
-            let arr = c.inbuf.view_of().to_vec()
-            let id = arr[4]
+            let id = first[4]
             let hdr_bytes = c.inbuf.view_of()[0u64..8u64].to_vec()
             if id == 3u8 {
                 c.outbuf.push_bytes(hdr_bytes.view_of())
@@ -1370,10 +1378,10 @@ fn process_conn_buffer(mut c: Conn, mut b: Broker) {
             return
         }
         if c.inbuf.len() < size { break }
-        let arr2 = c.inbuf.view_of().to_vec()
+        let arr2 = c.inbuf.view_of()
         let ftype = arr2[5]
         let channel = read_be16(arr2, 6u64)
-        let body = arr2.slice(8u64, size)
+        let body = arr2[8u64..size].to_vec()
         c.inbuf.consume(size)
         handle_amqp_body(mut c, mut b, channel, ftype, body)
     }
@@ -1438,7 +1446,24 @@ pub fn on_client(mut s: Server, raw: u64) needs { std.sys.Net, std.sys.Clock } {
     }
 }
 
+// Active receivers need regular delivery and lock checks. With no clients,
+// the next scheduled delivery or TTL is the only reason to wake the poller.
+pub fn poll_timeout(s: Server) -> Option<u64> needs { std.sys.Clock } {
+    if s.conns.len() > 0 { return .Some(20_000_000u64) }
+    let deadline = s.b.next_expiry
+    if s.b.scheduled.len() > 0 && (deadline == 0 || s.b.next_scheduled < deadline) {
+        deadline = s.b.next_scheduled
+    }
+    if deadline == 0 { return .None }
+    let now = std.time.wall_ns() / 1000000i64
+    if deadline <= now { return .Some(0u64) }
+    // Periodically recheck wall time even for very distant deadlines.
+    if deadline - now > 60_000 { return .Some(60_000_000_000u64) }
+    .Some((deadline - now).to_u64() * 1000000u64)
+}
+
 pub fn pump(mut s: Server, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if s.conns.len() == 0 && s.b.scheduled.len() == 0 && s.b.next_expiry == 0 { return }
     let now = std.time.wall_ns() / 1000000i64
     touch(mut s.b, now)
     release_due(mut s.b, now)
@@ -1457,7 +1482,7 @@ pub fn pump(mut s: Server, mut poller: std.sys.Poller) needs { std.sys.Net, std.
     let ri: u64 = s.conns.len()
     while ri > 0u64 {
         let j = ri - 1u64
-        if s.conns[j].closed && (s.conns[j].outpos >= s.conns[j].outbuf.len() || s.conns[j].outbuf.len() == 0u64) {
+        if s.conns[j].closed {
             let raw = s.conns[j].raw
             release_conn_sessions(mut s.b, s.conns[j].id)
             // Unsettled deliveries are released back to their entities.
@@ -1485,7 +1510,7 @@ fn run_server(listener: std.os.Fd, lock_ms: i64, session_lock_ms: i64) needs { s
     let events = Vec.new<std.sys.PollEvent>()
     loop {
         events.clear()
-        let _ = std.sys.Poll.wait(mut poller, mut events, .Some(20_000_000u64)) ?? { break }
+        let _ = std.sys.Poll.wait(mut poller, mut events, poll_timeout(s)) ?? { break }
         for ev in events {
             if ev.token.raw == 0 {
                 accept_all(mut s, mut poller, fd)

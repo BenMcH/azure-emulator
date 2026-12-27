@@ -1,0 +1,22 @@
+services:
+  emulator:
+    stop_grace_period: 1s
+    image: ${AZURE_EMULATOR_IMAGE:-azure-emulator:local}
+    environment:
+      AZURE_EMULATOR_CONFIG: /config/emulator.conf
+    volumes:
+      - type: bind
+        source: ${EMULATOR_CONFIG_FILE:-./emulator.conf}
+        target: /config/emulator.conf
+        read_only: true
+        bind:
+          create_host_path: false
+    ports:
+      - "127.0.0.1:${SERVICEBUS_PORT:-5672}:5672"
+      - "127.0.0.1:${COSMOS_PORT:-8081}:8081"
+      - "127.0.0.1:${KEYVAULT_PORT:-8443}:8443"
+      - "127.0.0.1:${BLOB_PORT:-10000}:10000"
+      - "127.0.0.1:${QUEUES_PORT:-10001}:10001"
+      - "127.0.0.1:${TABLES_PORT:-10002}:10002"
+      - "127.0.0.1:${FILES_PORT:-10003}:10003"
+      - "127.0.0.1:${APPCONFIG_PORT:-18082}:18082"

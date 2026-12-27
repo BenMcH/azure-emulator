@@ -13,9 +13,6 @@ jobs:
   integration:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
-    permissions:
-      contents: write
-      packages: write
     env:
       IMAGE: ghcr.io/benmch/azure-emulator:${{ github.sha }}
     steps:
@@ -31,10 +28,19 @@ jobs:
           echo '0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84  blood.tar.gz' | sha256sum -c -
           tar xzf blood.tar.gz
           echo "$PWD" >> "$GITHUB_PATH"
+      - name: Validate workspace and Compose configuration
+        run: |
+          blood check
+          blood test
+          docker compose config --quiet
       - name: Build container
         run: ./packaging/image.sh
       - name: Python Azure SDK integration tests
         run: ./packaging/test.sh
+      - name: Test mounted configuration and Compose overrides
+        run: ./packaging/test-config.sh
+      - name: Run complete Docker Compose project example
+        run: examples/compose/run.sh
       - uses: actions/setup-node@v4
         with:
           node-version: 24
@@ -49,14 +55,39 @@ jobs:
         run: |
           .venv/bin/python benchmarks/docker.py | tee benchmark.txt
           cat benchmark.txt >> "$GITHUB_STEP_SUMMARY"
-      - name: Publish tested image and downloadable archive
+      - name: Save tested image
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
           version="ghcr.io/benmch/azure-emulator:$GITHUB_REF_NAME"
           docker tag "$IMAGE" "$version"
           docker save "$version" | gzip > azure-emulator-linux-amd64.tar.gz
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
+        with:
+          name: tested-image
+          path: |
+            azure-emulator-linux-amd64.tar.gz
+            benchmark.txt
+          retention-days: 1
+
+  publish:
+    needs: integration
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: tested-image
+      - name: Publish tested image and downloadable archive
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          version="ghcr.io/benmch/azure-emulator:$GITHUB_REF_NAME"
+          docker load -i azure-emulator-linux-amd64.tar.gz
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
             gh release upload "$GITHUB_REF_NAME" azure-emulator-linux-amd64.tar.gz --clobber
           else

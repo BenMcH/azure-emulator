@@ -14,26 +14,25 @@ pub fn bind(mut poll: std.sys.Poller, host: u32, port: u64, token: u64) -> i32 n
     fd
 }
 
-pub fn serve(mut poll: std.sys.Poller) needs { keyvault.OpenSsl, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
-    let args = std.os.args()
-    let .Some(host) = queues.parse_host(queues.configured_host(args)) else { fail std.sys.io(.Invalid, "QUEUES_HOST") }
-    let qfd = bind(mut poll, host, queues.configured_port(args), queues.LISTENER)?
-    let afd = bind(mut poll, appconfig.configured_host(), appconfig.configured_port(), queues.LISTENER + 1)?
-    let ffd = bind(mut poll, files.configured_host(), files.configured_port(), queues.LISTENER + 2)?
-    let tfd = bind(mut poll, tables.configured_host(), tables.configured_port(), queues.LISTENER + 3)?
-    let bfd = bind(mut poll, blob.configured_host(), blob.configured_port(), queues.LISTENER + 4)?
-    let .Some(sbhost) = queues.parse_host(appconfig.env_or("SERVICEBUS_HOST", "127.0.0.1")) else { fail std.sys.io(.Invalid, "SERVICEBUS_HOST") }
-    let sbport = std.num.parse_u64(appconfig.env_or("SERVICEBUS_PORT", "5672")) ?? 0u64
-    let sbfd = bind(mut poll, sbhost, sbport, queues.LISTENER + 5)?
-    let .Some(khost) = queues.parse_host(appconfig.env_or("KEYVAULT_HOST", "127.0.0.1")) else { fail std.sys.io(.Invalid, "KEYVAULT_HOST") }
-    let kport = std.num.parse_u64(appconfig.env_or("KEYVAULT_PORT", "8443")) ?? 0u64
-    let kfd = bind(mut poll, khost, kport, queues.LISTENER + 6)?
-    let cfd = bind(mut poll, cosmos.configured_host(), cosmos.configured_port(), queues.LISTENER + 7)?
+pub fn serve(mut poll: std.sys.Poller) needs { keyvault.OpenSsl, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let cfg = load_config()?
+    let qfd = listen(cfg, mut poll, "queues", "QUEUES", 10001, 0)?
+    let afd = listen(cfg, mut poll, "appconfig", "APPCONFIG", 18082, 1)?
+    let ffd = listen(cfg, mut poll, "files", "FILES", 10003, 2)?
+    let tfd = listen(cfg, mut poll, "tables", "TABLES", 10002, 3)?
+    let bfd = listen(cfg, mut poll, "blob", "BLOB", 10000, 4)?
+    let sbfd = listen(cfg, mut poll, "servicebus", "SERVICEBUS", 5672, 5)?
+    let kfd = listen(cfg, mut poll, "keyvault", "KEYVAULT", 8443, 6)?
+    let cfd = listen(cfg, mut poll, "cosmos", "COSMOS", 8081, 7)?
     let db = cosmos.Server.new()
-    let kv = keyvault.Server.new(appconfig.env_or("KEYVAULT_CERT", "keyvault/.runtime/cert.pem"), appconfig.env_or("KEYVAULT_KEY", "keyvault/.runtime/key.pem"))
-    if kv.ctx == 0 { fail std.sys.io(.Invalid, "Key Vault TLS certificate, key or OpenSSL") }
-    let lock_ms = servicebus.configured_lock_ms()
-    let sb = servicebus.Server.new_with(lock_ms, servicebus.configured_session_lock_ms(lock_ms))
+    let kv = if kfd >= 0 {
+        keyvault.Server.new(setting(cfg, "KEYVAULT_CERT", "keyvault/.runtime/cert.pem"), setting(cfg, "KEYVAULT_KEY", "keyvault/.runtime/key.pem"))
+    } else {
+        keyvault.Server.disabled()
+    }
+    if kfd >= 0 && kv.ctx == 0 { fail std.sys.io(.Invalid, "Key Vault TLS certificate, key or OpenSSL") }
+    let lock_ms = duration(cfg, "SERVICEBUS_LOCK_MS", 30000)?
+    let sb = servicebus.Server.new_with(lock_ms, duration(cfg, "SERVICEBUS_SESSION_LOCK_MS", lock_ms)?)
     let b = blob.Server.new()
     let t = tables.Server.new()
     let f = files.Server.new()
@@ -41,7 +40,7 @@ pub fn serve(mut poll: std.sys.Poller) needs { keyvault.OpenSsl, std.sys.Env, st
     let a = appconfig.Server.new()
     let ready = Vec.with_capacity(std.sys.POLL_BATCH)
     loop {
-        let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(20_000_000u64))?
+        let _ = std.sys.Poll.wait(mut poll, mut ready, servicebus.poll_timeout(sb))?
         for i in 0..ready.len() {
             let ev = ready[i]
             if ev.token.raw == queues.LISTENER {
@@ -85,7 +84,7 @@ pub fn serve(mut poll: std.sys.Poller) needs { keyvault.OpenSsl, std.sys.Env, st
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Net, std.sys.Clock } {
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Net, std.sys.Clock } {
     try {
         let poll = std.sys.Poll.open()?
         defer { std.sys.Poll.close(mut poll) ?? () }

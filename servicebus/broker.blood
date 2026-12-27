@@ -30,6 +30,8 @@ struct ScheduledMsg {
 }
 
 struct Broker {
+    next_expiry: i64
+    next_scheduled: i64
     queues: Map<str, QueueState>
     topics: Map<str, Vec<str>>
     scheduled: Vec<ScheduledMsg>
@@ -46,6 +48,8 @@ fn new_broker() -> Broker {
 
 fn new_broker_with(lock_ms: i64, session_lock_ms: i64) -> Broker {
     Broker {
+        next_expiry: 0
+        next_scheduled: 0
         queues: Map.new<str, QueueState>()
         topics: Map.new<str, Vec<str>>()
         scheduled: Vec.new<ScheduledMsg>()
@@ -98,6 +102,7 @@ fn enqueue_into(mut b: Broker, key: str, payload: Vec<u8>, id: u64) {
     let sid = message_group_id(payload.clone())
     let enqueued = b.now_ms
     let expires = message_expiry_ms(payload.clone(), enqueued)
+    note_expiry(mut b, expires)
     q.msgs.push(StoredMsg { id: id, payload: payload.clone(), delivery_count: 0u32, session_id: sid, enqueued_ms: enqueued, expires_at_ms: expires })
     b.queues.insert(key.clone(), move q)
 }
@@ -127,6 +132,7 @@ fn enqueue(mut b: Broker, entity: str, payload: Vec<u8>) -> u64 {
 fn schedule_message(mut b: Broker, entity: str, payload: Vec<u8>, due_ms: i64) -> u64 {
     let id = b.next_id
     b.next_id = b.next_id + 1u64
+    if b.scheduled.len() == 0 || due_ms < b.next_scheduled { b.next_scheduled = due_ms }
     b.scheduled.push(ScheduledMsg { id: id, due_ms: due_ms, entity: entity.clone(), payload: payload.clone() })
     id
 }
@@ -147,12 +153,14 @@ fn cancel_scheduled(mut b: Broker, id: u64) -> bool {
 }
 
 fn release_due(mut b: Broker, now_ms: i64) {
+    if b.scheduled.len() == 0 || b.next_scheduled > now_ms { return }
     let old = std.mem.take(mut b.scheduled)
     let keep = Vec.new<ScheduledMsg>()
     for s in move old {
         if s.due_ms <= now_ms {
             enqueue_at(mut b, s.entity, s.payload, s.id)
         } else {
+            if keep.len() == 0 || s.due_ms < b.next_scheduled { b.next_scheduled = s.due_ms }
             keep.push(move s)
         }
     }
@@ -209,6 +217,7 @@ fn pop_matching(mut b: Broker, entity: str, session_filter: str, is_session: boo
 }
 
 fn requeue(mut b: Broker, entity: str, msg: StoredMsg, front: bool) {
+    note_expiry(mut b, msg.expires_at_ms)
     let q = b.queues.shift_remove(entity.clone()) ?? QueueState { msgs: Vec.new<StoredMsg>() }
     let next = StoredMsg {
         id: msg.id
@@ -233,11 +242,19 @@ fn dead_letter(mut b: Broker, entity: str, msg: StoredMsg, reason: str, desc: st
     }
     let q = b.queues.shift_remove(dead_key.clone()) ?? QueueState { msgs: Vec.new<StoredMsg>() }
     let dl = annotate_dead_letter(msg.payload.clone(), reason, desc)
-    q.msgs.push(StoredMsg { id: msg.id, payload: move dl, delivery_count: msg.delivery_count, session_id: msg.session_id.clone(), enqueued_ms: msg.enqueued_ms, expires_at_ms: msg.expires_at_ms })
+    q.msgs.push(StoredMsg { id: msg.id, payload: move dl, delivery_count: msg.delivery_count, session_id: msg.session_id.clone(), enqueued_ms: msg.enqueued_ms, expires_at_ms: 0i64 })
     b.queues.insert(dead_key.clone(), move q)
 }
 
+fn note_expiry(mut b: Broker, deadline: i64) {
+    if deadline > 0 && (b.next_expiry == 0 || deadline < b.next_expiry) {
+        b.next_expiry = deadline
+    }
+}
+
 fn purge_expired(mut b: Broker, now_ms: i64) {
+    if b.next_expiry == 0 || b.next_expiry > now_ms { return }
+    b.next_expiry = 0
     let keys = b.queues.keys()
     let ki = 0u64
     while ki < keys.len() {
@@ -246,6 +263,7 @@ fn purge_expired(mut b: Broker, now_ms: i64) {
         let keep = Vec.new<StoredMsg>()
         for m in move q.msgs {
             if m.expires_at_ms == 0i64 || m.expires_at_ms > now_ms {
+                note_expiry(mut b, m.expires_at_ms)
                 keep.push(move m)
             }
         }
@@ -317,10 +335,11 @@ fn release_session(mut b: Broker, entity: str, sid: str, conn_id: u64, channel: 
     }
 }
 
-fn renew_session(mut b: Broker, entity: str, sid: str) -> i64 {
+fn renew_session(mut b: Broker, entity: str, sid: str, owner: u64) -> i64 {
     let key = session_key(entity.clone(), sid.clone())
     match b.sessions.lookup(key.clone()) {
         Option.Some(l) => {
+            if l.owner_conn != owner { return 0i64 }
             if l.expires_at_ms <= b.now_ms {
                 let _ = b.sessions.shift_remove(key)
                 return 0i64
@@ -436,4 +455,16 @@ fn peek_from(b: Broker, entity: str, from_seq: u64, max_count: u64) -> Vec<Store
         Option.None => {}
     }
     out
+}
+
+test "stale session owners cannot extend a new lease" {
+    let b = new_broker_with(100, 100)
+    touch(mut b, 1)
+    assert acquire_session(mut b, "orders", "s", 1, 0, 0)
+    touch(mut b, 110)
+    assert acquire_session(mut b, "orders", "s", 2, 0, 0)
+    touch(mut b, 120)
+    assert renew_session(mut b, "orders", "s", 1) == 0
+    assert session_expiry_ms(b, "orders", "s") == 210
+    assert renew_session(mut b, "orders", "s", 2) == 220
 }

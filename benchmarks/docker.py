@@ -13,6 +13,9 @@ def docker(*args):
     return subprocess.check_output(["docker", *args], text=True).strip()
 
 
+count = int(os.getenv("BENCH_ITEMS", "1"))
+if count < 1:
+    raise ValueError("BENCH_ITEMS must be positive")
 image = os.getenv("IMAGE", "azure-emulator:local")
 print(f"Image size: {int(docker('image', 'inspect', image, '--format', '{{.Size}}')) / 1e6:.2f} MB")
 starts = []
@@ -39,11 +42,13 @@ for iteration in range(5):
             db = client.create_database("bench")
             items = db.create_container("items", partition_key=PartitionKey(path="/tenant"))
             payload = "a" * 1024
-            items.create_item({"id": "1", "tenant": "a", "data": payload})
+            for index in range(count):
+                items.create_item({"id": str(index + 1), "tenant": "a", "data": payload})
+            print(f"Reading item {count} of {count}")
 
             def read(_):
                 before = time.perf_counter()
-                if items.read_item("1", partition_key="a")["data"] != payload:
+                if items.read_item(str(count), partition_key="a")["data"] != payload:
                     raise ValueError("Unexpected document")
                 return (time.perf_counter() - before) * 1000
 

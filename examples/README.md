@@ -21,6 +21,9 @@ The examples implement the same order-fulfillment flow in each language:
 6. In Python, also publish an `OrderProcessed` event through **Service Bus**,
    receive it with a peek-lock receiver, and settle it.
 
+For a self-contained Docker Compose test project that uses its own
+`emulator.conf`, see [compose/README.md](compose/README.md).
+
 ## Compatibility matrix
 
 | Language | Key Vault | Blob | Queue | Table | Cosmos DB | Service Bus |
