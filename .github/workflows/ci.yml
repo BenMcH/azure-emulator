@@ -35,6 +35,16 @@ jobs:
         run: ./packaging/image.sh
       - name: Python Azure SDK integration tests
         run: ./packaging/test.sh
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+      - name: Run Python, TypeScript and C# SDK examples
+        run: |
+          npm ci --prefix examples/node
+          examples/scripts/run-against-emulator.sh all
       - name: Cold start and Cosmos throughput
         run: |
           .venv/bin/python benchmarks/docker.py | tee benchmark.txt

@@ -10,11 +10,10 @@ the container to clear all data. No Azure subscription is required.
 
 ## Quick start
 
-Download the Linux x86-64 image from [release 0.1](https://github.com/BenMcH/azure-emulator/releases/tag/0.1)
-and start all endpoints on loopback.
+Start all endpoints on loopback with the public Linux x86-64 image. An offline archive is also available from [release 0.1](https://github.com/BenMcH/azure-emulator/releases/tag/0.1).
 
 ```sh
-curl -fL https://github.com/BenMcH/azure-emulator/releases/download/0.1/azure-emulator-linux-amd64.tar.gz | docker load
+docker pull ghcr.io/benmch/azure-emulator:0.1
 docker run --rm -p 127.0.0.1:5672:5672 -p 127.0.0.1:8081:8081 -p 127.0.0.1:8443:8443 \
   -p 127.0.0.1:10000-10003:10000-10003 -p 127.0.0.1:18082:18082 ghcr.io/benmch/azure-emulator:0.1
 ```
@@ -26,6 +25,27 @@ guide for SDK configuration and compatibility limits.
 the image contains a disposable TLS key, and some Azure behaviors are incomplete.
 Service Bus uses plain AMQP. Key Vault currently supports secrets. This is an
 independent project with no Microsoft affiliation.
+
+## Native SDK examples
+
+Follow an order from a signed blob through a storage queue to updated Table
+and Cosmos DB records. The worker verifies the signature using a Key Vault
+secret. The Python example also publishes and settles a Service Bus event.
+
+- [Python](examples/python/main.py)
+- [TypeScript / Node.js](examples/node/src/main.ts)
+- [C# / .NET](examples/dotnet/OrderFlow/Program.cs)
+
+After [installing example dependencies](examples/README.md#prerequisites), run
+one language or all three. The runner starts a disposable container on temporary
+ports and cleans up afterwards.
+
+```sh
+IMAGE=ghcr.io/benmch/azure-emulator:0.1 examples/scripts/run-against-emulator.sh all
+```
+
+See the [compatibility matrix](examples/README.md#compatibility-matrix) for
+Service Bus and Cosmos SDK limitations.
 
 ## Endpoints
 
