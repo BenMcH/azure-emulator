@@ -19,6 +19,7 @@ bundle() {
 mkdir -p build
 blood build emulator.main -o build/azure-emulator
 bundle build/azure-emulator /app/azure-emulator
+install -Dm644 LICENSE "$root/app/LICENSE"
 ssl=$(ldd "$(command -v openssl)" | awk '/libssl.so/ {print $3}')
 bundle "$ssl" "/usr/lib/$(basename "$ssl")"
 bash packaging/cert.sh "$root/app/keyvault/.runtime"

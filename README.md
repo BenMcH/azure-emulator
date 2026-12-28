@@ -223,3 +223,7 @@ network overhead. They measure this workload on one host, not server capacity.
 Pull requests and pushes to main build the image and run the Python SDK suites
 against it. Numeric release tags also publish that tested image to GHCR and
 attach a compressed Docker archive to GitHub Releases.
+
+## License
+
+[MIT](LICENSE)
