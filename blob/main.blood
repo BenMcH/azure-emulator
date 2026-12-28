@@ -6,243 +6,55 @@ pub const LISTENER: u64 = 9223372036854775808
 
 pub struct Server {
     store: Store,
-    conns: Map<i32, Conn>,
-}
-
-pub struct Conn {
-    inbox: std.bytes.Bytes,
-    outbox: std.bytes.Bytes,
-    responded: bool,
-    continue_sent: bool,
-}
-
-@derive(Copy)
-pub enum Step {
-    Moved { n: u64 }
-    Blocked
-    Ended
-    Failed
-}
-
-pub fn Conn.new() -> Conn {
-    Conn {
-        inbox: std.bytes.Bytes.with_capacity(8192),
-        outbox: std.bytes.Bytes.with_capacity(8192),
-        responded: false,
-        continue_sent: false,
-    }
 }
 
 pub fn Server.new() -> Server {
-    Server { store: Store.new(), conns: Map.new() }
+    Server { store: Store.new() }
 }
 
-pub fn Step.of(err: std.sys.IoError) -> Step {
-    match err.kind {
-        .WouldBlock => .Blocked,
-        .Other(code) => if code == std.os.EINTR { .Blocked } else { .Failed },
-        _ => .Failed,
-    }
-}
-
-pub fn read_some(fd: i32, mut into: std.bytes.Bytes) -> Step needs { std.sys.Net } {
-    let f = std.os.from_raw(fd)
-    let got: Step = try {
-        let n = std.sys.Net.recv_upto(f, mut into, 65536)?
-        if n == 0 { .Ended } else { .Moved(n) }
-    } catch { err => Step.of(err) }
-    let _ = std.os.into_raw(move f)
-    got
-}
-
-pub fn write_some(fd: i32, tx: std.bytes.Bytes, from: u64) -> Step needs { std.sys.Net } {
-    let f = std.os.from_raw(fd)
-    let put: Step = try {
-        .Moved(std.sys.Net.send_from(f, tx, from)?)
-    } catch { err => Step.of(err) }
-    let _ = std.os.into_raw(move f)
-    put
-}
-
-pub fn close_fd(fd: i32) needs { std.sys.Net } {
-    let f = std.os.from_raw(fd)
-    std.sys.Net.close_quiet(move f)
-}
-
-pub fn watch_token(mut poll: std.sys.Poller, fd: i32, raw: u64, interest: std.sys.Interest) -> bool needs { std.sys.Poll } {
-    let token = std.sys.Token { raw: raw }
-    try {
-        std.sys.Poll.modify(mut poll, fd, token, interest)?
-        true
-    } catch {
-        std.sys.IoError { kind: _, path: _ } => {
-            try {
-                std.sys.Poll.register(mut poll, fd, token, interest)?
-                true
-            } catch {
-                std.sys.IoError { kind: _, path: _ } => false,
-            }
-        },
-    }
-}
-
-pub fn watch(mut poll: std.sys.Poller, fd: i32, interest: std.sys.Interest) -> bool needs { std.sys.Poll } {
-    watch_token(mut poll, fd, fd.to_u64() + 1, interest)
-}
-
-pub fn process_inbox(mut srv: Server, mut c: Conn, now_ns: i64) needs { std.sys.Clock } {
-    if c.responded {
+pub fn process_inbox(mut server: Server, mut connection: httpwire.Connection) needs { std.sys.Clock } {
+    if connection.responded {
         return
     }
-    match parse_request(c.inbox.view_of()) {
+    let now_ns = std.time.wall_ns()
+    match parse_request(connection.inbox.view_of()) {
         .NeedMore => {},
         .Continue => {
-            if !c.continue_sent {
-                c.continue_sent = true
-                c.outbox.push_str("HTTP/1.1 100 Continue\r\n\r\n")
+            if !connection.continue_sent {
+                connection.continue_sent = true
+                connection.outbox.push_str("HTTP/1.1 100 Continue\r\n\r\n")
             }
         },
         .Bad { detail: detail } => {
             let resp = render_error(api_error(400, "InvalidInput", detail))
             let bytes = render_http_response(resp, false)
-            c.outbox.push_bytes(bytes.view_of())
-            c.responded = true
+            connection.outbox.push_bytes(bytes.view_of())
+            connection.responded = true
         },
         .Ready { request: req, expect_continue: expect_continue } => {
-            if expect_continue && !c.continue_sent {
-                c.continue_sent = true
-                c.outbox.push_str("HTTP/1.1 100 Continue\r\n\r\n")
+            if expect_continue && !connection.continue_sent {
+                connection.continue_sent = true
+                connection.outbox.push_str("HTTP/1.1 100 Continue\r\n\r\n")
             }
             let head = req.method == "HEAD"
             let resp = try {
-                dispatch(mut srv.store, req, now_ns)?
+                dispatch(mut server.store, req, now_ns)?
             } catch {
                 err => render_error(err),
             }
             let bytes = render_http_response(resp, head)
-            c.outbox.push_bytes(bytes.view_of())
-            c.responded = true
+            connection.outbox.push_bytes(bytes.view_of())
+            connection.responded = true
         },
     }
 }
 
-pub fn flush(mut poll: std.sys.Poller, fd: i32, mut c: Conn) -> bool needs { std.sys.Poll, std.sys.Net } {
-    let sent: Step = loop (at: u64 = 0) {
-        if at == c.outbox.len() {
-            break .Moved(at)
-        }
-        match write_some(fd, c.outbox, at) {
-            .Moved(n) => continue(at + n),
-            .Blocked => break .Moved(at),
-            _ => break .Failed,
-        }
-    }
-    match sent {
-        .Moved(n) => {
-            c.outbox.consume(n)
-            if c.outbox.len() == 0 {
-                if c.responded {
-                    return false
-                }
-                return watch(mut poll, fd, std.sys.Interest.of(.Readable))
-            }
-            watch(mut poll, fd, std.sys.Interest.of(.Writable))
-        },
-        _ => false,
-    }
-}
-
-pub fn hang_up(mut s: Server, mut poll: std.sys.Poller, fd: i32) needs { std.sys.Poll, std.sys.Net } {
-    let _ = s.conns.remove(fd)
-    std.sys.Poll.deregister(mut poll, fd) ?? ()
-    close_fd(fd)
-}
-
-pub fn accept_all(mut s: Server, mut poll: std.sys.Poller, listener: i32) needs { std.sys.Poll, std.sys.Net } {
-    loop {
-        let l = std.os.from_raw(listener)
-        let next: Option<std.os.Fd> = try {
-            .Some(std.sys.Net.accept_nonblocking(l)?)
-        } catch {
-            std.sys.IoError { kind: _, path: _ } => .None,
-        }
-        let _ = std.os.into_raw(move l)
-        match next {
-            .None => break,
-            .Some(client) => {
-                let fd = std.os.into_raw(move client)
-                if watch(mut poll, fd, std.sys.Interest.of(.Readable)) {
-                    s.conns.insert(fd, Conn.new())
-                } else {
-                    close_fd(fd)
-                }
-                continue
-            },
-        }
-    }
-}
-
-pub fn on_client(mut s: Server, mut poll: std.sys.Poller, fd: i32, writable: bool, dead: bool) needs { std.sys.Poll, std.sys.Net, std.sys.Clock } {
-    if !s.conns.contains(fd) {
-        return
-    }
-    if dead {
-        hang_up(mut s, mut poll, fd)
-        return
-    }
-    let held = s.conns.remove(fd)
-    let .Some(c) = held else { return }
-    let open = if writable {
-        flush(mut poll, fd, mut c)
-    } else {
-        match read_some(fd, mut c.inbox) {
-            .Moved(_) => {
-                let now_ns = std.time.wall_ns()
-                process_inbox(mut s, mut c, now_ns)
-                if c.outbox.len() > 0 {
-                    flush(mut poll, fd, mut c)
-                } else {
-                    watch(mut poll, fd, std.sys.Interest.of(.Readable))
-                }
-            },
-            .Blocked => watch(mut poll, fd, std.sys.Interest.of(.Readable)),
-            _ => false,
-        }
-    }
-    if open {
-        s.conns.insert(fd, move c)
-    } else {
-        std.sys.Poll.deregister(mut poll, fd) ?? ()
-        close_fd(fd)
-    }
-}
-
-pub fn run(listener: i32, mut poll: std.sys.Poller, mut s: Server) -> std.sys.IoError needs { std.sys.Poll, std.sys.Net, std.sys.Clock } {
-    let watched = watch_token(mut poll, listener, LISTENER, std.sys.Interest.of(.Readable))
-    if !watched {
-        return std.sys.io(std.sys.IoKind.Invalid, "listener")
-    }
-    let ready = Vec.with_capacity(std.sys.POLL_BATCH)
-    loop {
-        let failed: Option<std.sys.IoError> = try {
-            let _ = std.sys.Poll.wait(mut poll, mut ready, .None)?
-            for i in 0..ready.len() {
-                let ev = ready[i]
-                if ev.token.raw == LISTENER {
-                    accept_all(mut s, mut poll, listener)
-                } else {
-                    on_client(mut s, mut poll, (ev.token.raw - 1).to_i32(), ev.writable, ev.hangup || ev.error)
-                }
-            }
-            .None
-        } catch {
-            err => .Some(err),
-        }
-        match failed {
-            .Some(value) => break value,
-            .None => continue,
-        }
-    }
+pub fn serve(host_bits: u32, port: u16) needs { std.sys.Poll, std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let state = Server.new()
+    let stopped = httpwire.serve(host_bits, port, mut state, { |mut server: Server, mut connection: httpwire.Connection| {
+        process_inbox(mut server, mut connection)
+    } })
+    fail stopped
 }
 
 pub fn env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
@@ -318,46 +130,20 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Ne
         std.sys.Stdio.eprintln("blob: BLOB_PORT must be 1 to 65535")
         return 1
     }
-    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(host_bits), port.to_u16())
-    let listener = try {
-        std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, backlog: 128i32 })?
-    } catch {
-        err => {
-            std.sys.Stdio.eprintln("blob: could not listen on port ${port}")
-            return 1
-        },
-    }
-    let blocked: Option<std.sys.IoError> = try {
-        std.sys.Net.set_nonblocking(listener, true)?
+    std.sys.Stdio.eprintln("blob: listening on http://127.0.0.1:${port}")
+    let failure: Option<std.sys.IoError> = try {
+        serve(host_bits, port.to_u16())?
         .None
     } catch {
-        err => .Some(err),
+        error => .Some(error),
     }
-    let raw = std.os.into_raw(move listener)
-    if blocked is .Some(value) {
-        close_fd(raw)
-        std.sys.Stdio.eprintln("blob: could not configure listener")
-        return 1
-    }
-    let poll: Option<std.sys.Poller> = try {
-        .Some(std.sys.Poll.open()?)
-    } catch {
-        std.sys.IoError { kind: _, path: _ } => .None,
-    }
-    match poll {
-        .None => {
-            close_fd(raw)
-            std.sys.Stdio.eprintln("blob: could not create poll queue")
+    match failure {
+        .Some(error) => {
+            std.sys.Stdio.eprintln("blob: $error")
             return 1
         },
-        .Some(queue) => {
-            let q = queue
-            std.sys.Stdio.eprintln("blob: listening on http://127.0.0.1:${port}")
-            let state = Server.new()
-            let stopped = run(raw, mut q, mut state)
-            std.sys.Poll.close(mut q) ?? ()
-            close_fd(raw)
-            std.sys.Stdio.eprintln("blob: $stopped")
+        .None => {
+            std.sys.Stdio.eprintln("blob: stopped")
             return 1
         },
     }

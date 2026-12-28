@@ -49,8 +49,8 @@ pub fn tls_write(ssl: u64, data: [u8]) -> i32 needs { OpenSsl } {
     OpenSsl.kv_tls_write(ssl, data)
 }
 
-pub fn tls_ctx_free(ctx: u64) needs { OpenSsl } {
-    OpenSsl.kv_tls_ctx_free(ctx)
+pub fn tls_ctx_free(context: u64) needs { OpenSsl } {
+    OpenSsl.kv_tls_ctx_free(context)
 }
 
 pub fn tls_shutdown(ssl: u64) needs { OpenSsl } {
@@ -59,4 +59,96 @@ pub fn tls_shutdown(ssl: u64) needs { OpenSsl } {
 
 pub fn tls_free(ssl: u64) needs { OpenSsl } {
     OpenSsl.kv_tls_free(ssl)
+}
+
+/// Result of one non-blocking TLS operation. Positive outcomes carry progress;
+/// the want variants tell the event loop which readiness to await next.
+enum TlsProgress {
+    HandshakeComplete
+    Moved { count: u64 }
+    EndOfStream
+    WantRead
+    WantWrite
+    Failed
+}
+
+/// Owns one native TLS session bound to a client socket descriptor.
+struct TlsSocket {
+    priv handle: u64,
+    priv handshaking: bool,
+}
+
+fn TlsSocket.new(context: u64, fd: i32) -> Option<TlsSocket> needs { OpenSsl } {
+    if context == 0u64 {
+        return .None
+    }
+    let handle: u64 = OpenSsl.kv_tls_new(context, fd)
+    if handle == 0u64 {
+        .None
+    } else {
+        .Some(TlsSocket { handle, handshaking: true })
+    }
+}
+
+fn TlsSocket.is_handshaking(socket: TlsSocket) -> bool {
+    socket.handshaking
+}
+
+/// Gracefully shuts down and frees the native TLS session.
+fn TlsSocket.close(mut socket: TlsSocket) needs { OpenSsl } {
+    if socket.handle != 0u64 {
+        tls_shutdown(socket.handle)
+        tls_free(socket.handle)
+        socket.handle = 0u64
+    }
+}
+
+/// Frees the native TLS session without attempting a close_notify exchange.
+fn TlsSocket.discard(mut socket: TlsSocket) needs { OpenSsl } {
+    if socket.handle != 0u64 {
+        tls_free(socket.handle)
+        socket.handle = 0u64
+    }
+}
+
+fn TlsSocket.handshake(mut socket: TlsSocket) -> TlsProgress needs { OpenSsl } {
+    let result: i32 = tls_accept(socket.handle)
+    if result == 1i32 {
+        socket.handshaking = false
+        .HandshakeComplete
+    } else if result == TLS_WANT_READ {
+        .WantRead
+    } else if result == TLS_WANT_WRITE {
+        .WantWrite
+    } else {
+        .Failed
+    }
+}
+
+fn TlsSocket.read(mut socket: TlsSocket, mut buffer: [u8]) -> TlsProgress needs { OpenSsl } {
+    let result: i32 = tls_read(socket.handle, mut buffer)
+    if result > 0i32 {
+        .Moved { count: result.to_u64() }
+    } else if result == 0i32 {
+        .EndOfStream
+    } else if result == TLS_WANT_READ {
+        .WantRead
+    } else if result == TLS_WANT_WRITE {
+        .WantWrite
+    } else {
+        .Failed
+    }
+}
+
+fn TlsSocket.write(socket: TlsSocket, data: [u8]) -> TlsProgress needs { OpenSsl } {
+    let result: i32 = tls_write(socket.handle, data)
+    if result > 0i32 {
+        .Moved { count: result.to_u64() }
+    } else if result == TLS_WANT_READ {
+        .WantRead
+    } else if result == TLS_WANT_WRITE {
+        .WantWrite
+    } else {
+        .Failed
+    }
 }

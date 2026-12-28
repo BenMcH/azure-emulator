@@ -5,10 +5,9 @@ integration tests with the official `azure-cosmos` Python SDK. State lives only
 in memory and is cleared when the process exits. No external runtime, proxy, or
 native database is used.
 
-The standalone server listens on `http://127.0.0.1:8081` by default. It also
-exposes the `cosmos` package functions used by the shared single-process
-emulator (`Server.new`, `accept_all`, `on_client`, `configured_host`, and
-`configured_port`), with poll tokens `fd + 1` just like `files/main.blood`.
+The standalone server listens on `http://127.0.0.1:8081` by default. Both
+the standalone and shared servers pass incoming bytes to `cosmos.process_inbox`.
+The [HTTP transport](../httpwire/httpwire.blood) owns the sockets and buffers.
 
 ## Build and run
 

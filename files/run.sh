@@ -51,7 +51,7 @@ BIN="$DIR/build/files-server"
 NEED_BUILD=0
 if [ ! -x "$BIN" ]; then
     NEED_BUILD=1
-elif [ -n "$(find "$DIR" -maxdepth 1 -name '*.blood' -newer "$BIN" -print -quit)" ]; then
+elif [ -n "$(find "$DIR" "$DIR/../httpwire" -maxdepth 1 -name '*.blood' -newer "$BIN" -print -quit)" ]; then
     NEED_BUILD=1
 fi
 if [ "$NEED_BUILD" = "1" ]; then

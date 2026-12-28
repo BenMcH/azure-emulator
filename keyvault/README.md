@@ -82,11 +82,10 @@ The resulting binary is **463,792 bytes (~453 KiB)** with Blood 0.0.25 on x86-64
 
 - `kv.blood` — in-memory secret store, version management, JSON responses, and Key Vault REST
   behavior.
-- `server.blood` — HTTPS listener, non-blocking TLS event-loop handlers, HTTP/1.1
-  parsing/routing, and the `keyvault` program entry point. The module also exports
-  `Server.new(cert, key)`, `accept_all`, `on_client`, and `Server.conns` for the shared monolith
-  event loop; client descriptors use poll tokens `fd + 1` and require the `keyvault.OpenSsl` FFI
-  service (with `allow_ffi: true` on the dependent package).
+- `http.blood` parses decrypted HTTP requests, routes them and buffers responses.
+- `server.blood` drives the HTTPS listener and advances each TLS connection.
+  The shared event loop calls `ready` to check startup and `owns` to route
+  client events. The dependent package grants `allow_ffi: true` for OpenSSL.
 - `tls.blood` and `tls_shim.c` — thin non-blocking OpenSSL bindings. OpenSSL performs the TLS 1.2+
   handshake, certificate parsing, and all cryptography; the shim loads `libssl`, forwards calls,
   and returns WANT_READ / WANT_WRITE status for the event loop.

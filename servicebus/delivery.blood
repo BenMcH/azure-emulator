@@ -1,0 +1,604 @@
+namespace servicebus
+
+// Delivery state transitions for queued messages: TTL expiry, settlement,
+// message locks and session leases. AMQP framing lives in server.blood/codec.blood.
+
+const MESSAGE_LOCK_LOST: str = "com.microsoft:message-lock-lost"
+const SESSION_LOCK_LOST: str = "com.microsoft:session-lock-lost"
+
+struct SessionLock {
+    entity: str
+    session_id: str
+    owner_connection_id: u64
+    owner_channel: u16
+    owner_handle: u32
+    expires_at_ms: i64
+}
+
+struct InFlightDelivery {
+    channel: u16
+    delivery_id: u64
+    delivery_tag: Vec<u8>
+    link_handle: u32
+    entity: str
+    message: StoredMsg
+    lock_expires_at_ms: i64
+    lost_condition: str
+}
+
+enum DeliverySettlement {
+    Complete
+    Release
+    DeadLetter(str, str)
+}
+
+enum SettlementResult {
+    Settled
+    Missing
+    LockLost(str)
+}
+
+enum TokenLockState {
+    Active
+    Lost(str)
+    Missing
+}
+
+enum LockRenewal {
+    Renewed(Vec<i64>)
+    LockLost
+}
+
+// ---- Message expiry, requeue and dead-letter transitions -----------------
+
+fn note_expiry(mut broker: Broker, deadline_ms: i64) {
+    if deadline_ms > 0i64 && (broker.next_expiry == 0i64 || deadline_ms < broker.next_expiry) {
+        broker.next_expiry = deadline_ms
+    }
+}
+
+fn requeue_message(mut broker: Broker, entity_key: str, message: StoredMsg, to_front: bool) {
+    note_expiry(mut broker, message.expires_at_ms)
+    let queue_state = broker.queues.shift_remove(entity_key.clone()) ?? QueueState { msgs: Vec.new<StoredMsg>() }
+    let redelivery = StoredMsg {
+        id: message.id
+        payload: message.payload.clone()
+        delivery_count: message.delivery_count + 1u32
+        session_id: message.session_id.clone()
+        enqueued_ms: message.enqueued_ms
+        expires_at_ms: message.expires_at_ms
+    }
+    if to_front {
+        queue_state.msgs.insert(0u64, move redelivery) ?? ()
+    } else {
+        queue_state.msgs.push(move redelivery)
+    }
+    broker.queues.insert(entity_key.clone(), move queue_state)
+}
+
+fn dead_letter_message(mut broker: Broker, entity_key: str, message: StoredMsg, reason: str, description: str) {
+    let dead_letter_key = "${entity_key}/$$DeadLetterQueue"
+    if !broker.queues.contains(dead_letter_key) {
+        broker.queues.insert(dead_letter_key.clone(), QueueState { msgs: Vec.new<StoredMsg>() })
+    }
+    let queue_state = broker.queues.shift_remove(dead_letter_key.clone()) ?? QueueState { msgs: Vec.new<StoredMsg>() }
+    let annotated_payload = annotate_dead_letter(message.payload.clone(), reason, description)
+    queue_state.msgs.push(StoredMsg {
+        id: message.id
+        payload: move annotated_payload
+        delivery_count: message.delivery_count
+        session_id: message.session_id.clone()
+        enqueued_ms: message.enqueued_ms
+        expires_at_ms: 0i64
+    })
+    broker.queues.insert(dead_letter_key.clone(), move queue_state)
+}
+
+fn purge_expired_messages(mut broker: Broker, now_ms: i64) {
+    if broker.next_expiry == 0i64 || broker.next_expiry > now_ms { return }
+    broker.next_expiry = 0
+    let entity_keys = broker.queues.keys()
+    let key_index = 0u64
+    while key_index < entity_keys.len() {
+        let entity_key = entity_keys[key_index].clone()
+        let queue_state = broker.queues.shift_remove(entity_key.clone()) ?? QueueState { msgs: Vec.new<StoredMsg>() }
+        let kept_messages = Vec.new<StoredMsg>()
+        for message in move queue_state.msgs {
+            if message.expires_at_ms == 0i64 || message.expires_at_ms > now_ms {
+                note_expiry(mut broker, message.expires_at_ms)
+                kept_messages.push(move message)
+            }
+        }
+        broker.queues.insert(entity_key.clone(), QueueState { msgs: move kept_messages })
+        key_index += 1u64
+    }
+}
+
+// ---- Session lease transitions -------------------------------------------
+
+fn session_key(entity: str, session_id: str) -> str {
+    "${entity}\n${session_id}"
+}
+
+fn session_lock_active(broker: Broker, entity: str, session_id: str, now_ms: i64) -> bool {
+    match broker.sessions.lookup(session_key(entity, session_id)) {
+        Option.Some(lease) => lease.expires_at_ms > now_ms
+        Option.None => false
+    }
+}
+
+fn session_owned_by(broker: Broker, entity: str, session_id: str, connection_id: u64, channel: u16, handle: u32) -> bool {
+    match broker.sessions.lookup(session_key(entity, session_id)) {
+        Option.Some(lease) => lease.expires_at_ms > broker.now_ms
+            && lease.owner_connection_id == connection_id
+            && lease.owner_channel == channel
+            && lease.owner_handle == handle
+        Option.None => false
+    }
+}
+
+fn session_expiry_ms(broker: Broker, entity: str, session_id: str) -> i64 {
+    match broker.sessions.lookup(session_key(entity, session_id)) {
+        Option.Some(lease) => lease.expires_at_ms
+        Option.None => 0i64
+    }
+}
+
+fn acquire_session(mut broker: Broker, entity: str, session_id: str, connection_id: u64, channel: u16, handle: u32) -> bool {
+    let lease_key = session_key(entity.clone(), session_id.clone())
+    match broker.sessions.lookup(lease_key.clone()) {
+        Option.Some(lease) => {
+            let same_owner = lease.owner_connection_id == connection_id
+                && lease.owner_channel == channel
+                && lease.owner_handle == handle
+            if lease.expires_at_ms > broker.now_ms && !same_owner {
+                return false
+            }
+        }
+        Option.None => {}
+    }
+    let expires_at_ms = broker.now_ms + broker.session_lock_ms
+    broker.sessions.insert(lease_key, SessionLock {
+        entity: entity.clone()
+        session_id: session_id.clone()
+        owner_connection_id: connection_id
+        owner_channel: channel
+        owner_handle: handle
+        expires_at_ms: expires_at_ms
+    })
+    true
+}
+
+fn release_session(mut broker: Broker, entity: str, session_id: str, connection_id: u64, channel: u16, handle: u32) {
+    let lease_key = session_key(entity, session_id)
+    match broker.sessions.lookup(lease_key.clone()) {
+        Option.Some(lease) => {
+            if lease.owner_connection_id == connection_id
+                && lease.owner_channel == channel
+                && lease.owner_handle == handle {
+                let _ = broker.sessions.shift_remove(lease_key)
+            }
+        }
+        Option.None => {}
+    }
+}
+
+fn renew_session(mut broker: Broker, entity: str, session_id: str, owner_connection_id: u64) -> i64 {
+    let lease_key = session_key(entity.clone(), session_id.clone())
+    match broker.sessions.lookup(lease_key.clone()) {
+        Option.Some(lease) => {
+            if lease.owner_connection_id != owner_connection_id { return 0i64 }
+            if lease.expires_at_ms <= broker.now_ms {
+                let _ = broker.sessions.shift_remove(lease_key)
+                return 0i64
+            }
+            let expires_at_ms = broker.now_ms + broker.session_lock_ms
+            broker.sessions.insert(lease_key, SessionLock {
+                entity: entity.clone()
+                session_id: session_id.clone()
+                owner_connection_id: lease.owner_connection_id
+                owner_channel: lease.owner_channel
+                owner_handle: lease.owner_handle
+                expires_at_ms: expires_at_ms
+            })
+            expires_at_ms
+        }
+        Option.None => 0i64
+    }
+}
+
+fn expire_sessions(mut broker: Broker, now_ms: i64) {
+    let lease_keys = broker.sessions.keys()
+    let key_index = 0u64
+    while key_index < lease_keys.len() {
+        let lease_key = lease_keys[key_index].clone()
+        match broker.sessions.lookup(lease_key.clone()) {
+            Option.Some(lease) => {
+                if lease.expires_at_ms <= now_ms {
+                    let _ = broker.sessions.shift_remove(lease_key)
+                }
+            }
+            Option.None => {}
+        }
+        key_index += 1u64
+    }
+}
+
+fn release_connection_sessions(mut broker: Broker, connection_id: u64) {
+    let lease_keys = broker.sessions.keys()
+    let key_index = 0u64
+    while key_index < lease_keys.len() {
+        let lease_key = lease_keys[key_index].clone()
+        match broker.sessions.lookup(lease_key.clone()) {
+            Option.Some(lease) => {
+                if lease.owner_connection_id == connection_id {
+                    let _ = broker.sessions.shift_remove(lease_key)
+                }
+            }
+            Option.None => {}
+        }
+        key_index += 1u64
+    }
+}
+
+fn choose_available_session(broker: Broker, entity: str) -> Option<str> {
+    let queue_state = match broker.queues.lookup(entity) {
+        Option.Some(state) => state
+        Option.None => return Option.None
+    }
+    let message_index = 0u64
+    while message_index < queue_state.msgs.len() {
+        let session_id = queue_state.msgs[message_index].session_id.clone()
+        let expires_at_ms = queue_state.msgs[message_index].expires_at_ms
+        if session_id != ""
+            && (expires_at_ms == 0i64 || expires_at_ms > broker.now_ms)
+            && !session_lock_active(broker, entity, session_id.clone(), broker.now_ms) {
+            return Option.Some(session_id)
+        }
+        message_index += 1u64
+    }
+    Option.None
+}
+
+// ---- In-flight delivery lock and settlement transitions -------------------
+
+fn delivery_lock_deadline_ms(broker: Broker, session_id: str) -> i64 {
+    if session_id != "" { 0i64 } else { broker.now_ms + broker.lock_ms }
+}
+
+fn new_in_flight_delivery(
+    channel: u16,
+    delivery_id: u64,
+    delivery_tag: Vec<u8>,
+    link_handle: u32,
+    entity_key: str,
+    message: StoredMsg,
+    lock_expires_at_ms: i64,
+) -> InFlightDelivery {
+    InFlightDelivery {
+        channel: channel
+        delivery_id: delivery_id
+        delivery_tag: delivery_tag.clone()
+        link_handle: link_handle
+        entity: entity_key.clone()
+        message: message.clone()
+        lock_expires_at_ms: lock_expires_at_ms
+        lost_condition: ""
+    }
+}
+
+fn canonical_lock_token(delivery_tag: Vec<u8>) -> Vec<u8> {
+    let token = Vec.with_capacity<u8>(16u64)
+    if delivery_tag.len() == 16u64 {
+        token.push(delivery_tag[3])
+        token.push(delivery_tag[2])
+        token.push(delivery_tag[1])
+        token.push(delivery_tag[0])
+        token.push(delivery_tag[5])
+        token.push(delivery_tag[4])
+        token.push(delivery_tag[7])
+        token.push(delivery_tag[6])
+        let byte_index = 8u64
+        while byte_index < 16u64 {
+            token.push(delivery_tag[byte_index])
+            byte_index += 1u64
+        }
+    } else {
+        for byte in delivery_tag {
+            token.push(byte)
+        }
+    }
+    token
+}
+
+fn find_delivery_index(deliveries: Vec<InFlightDelivery>, channel: u16, delivery_id: u64) -> Option<u64> {
+    let index = 0u64
+    while index < deliveries.len() {
+        if deliveries[index].channel == channel && deliveries[index].delivery_id == delivery_id {
+            return Option.Some(index)
+        }
+        index += 1u64
+    }
+    Option.None
+}
+
+fn find_delivery_index_by_token(deliveries: Vec<InFlightDelivery>, token: Vec<u8>) -> Option<u64> {
+    let index = 0u64
+    while index < deliveries.len() {
+        if canonical_lock_token(deliveries[index].delivery_tag.clone()) == token {
+            return Option.Some(index)
+        }
+        index += 1u64
+    }
+    Option.None
+}
+
+fn find_active_delivery_index_by_token(deliveries: Vec<InFlightDelivery>, token: Vec<u8>) -> Option<u64> {
+    let index = 0u64
+    while index < deliveries.len() {
+        if deliveries[index].lost_condition == ""
+            && canonical_lock_token(deliveries[index].delivery_tag.clone()) == token {
+            return Option.Some(index)
+        }
+        index += 1u64
+    }
+    Option.None
+}
+
+fn token_lock_state(deliveries: Vec<InFlightDelivery>, token: Vec<u8>) -> TokenLockState {
+    match find_delivery_index_by_token(deliveries, token) {
+        Option.None => TokenLockState.Missing
+        Option.Some(index) => {
+            if deliveries[index].lost_condition != "" {
+                return TokenLockState.Lost(deliveries[index].lost_condition.clone())
+            }
+            TokenLockState.Active
+        }
+    }
+}
+
+fn apply_settlement(mut broker: Broker, delivery: InFlightDelivery, settlement: DeliverySettlement) {
+    match settlement {
+        .Complete => {}
+        .Release => requeue_message(mut broker, delivery.entity, delivery.message, false)
+        .DeadLetter(reason, description) => {
+            dead_letter_message(mut broker, delivery.entity, delivery.message, reason, description)
+        }
+    }
+}
+
+fn settle_delivery(mut deliveries: Vec<InFlightDelivery>, mut broker: Broker, channel: u16, delivery_id: u64, settlement: DeliverySettlement) -> SettlementResult {
+    let delivery_index = match find_delivery_index(deliveries, channel, delivery_id) {
+        Option.Some(index) => index
+        Option.None => return SettlementResult.Missing
+    }
+    let delivery = deliveries.swap_remove(delivery_index) ?? { return SettlementResult.Missing }
+    if delivery.lost_condition != "" {
+        return SettlementResult.LockLost(delivery.lost_condition)
+    }
+    apply_settlement(mut broker, delivery, settlement)
+    SettlementResult.Settled
+}
+
+fn settle_delivery_by_token(mut deliveries: Vec<InFlightDelivery>, mut broker: Broker, token: Vec<u8>, settlement: DeliverySettlement) -> SettlementResult {
+    let delivery_index = match find_delivery_index_by_token(deliveries, token) {
+        Option.Some(index) => index
+        Option.None => return SettlementResult.Missing
+    }
+    let delivery = deliveries.swap_remove(delivery_index) ?? { return SettlementResult.Missing }
+    if delivery.lost_condition != "" {
+        return SettlementResult.LockLost(delivery.lost_condition)
+    }
+    apply_settlement(mut broker, delivery, settlement)
+    SettlementResult.Settled
+}
+
+fn renew_message_locks(mut deliveries: Vec<InFlightDelivery>, broker: Broker, tokens: Vec<Vec<u8>>) -> LockRenewal {
+    let delivery_indices = Vec.new<u64>()
+    let token_index = 0u64
+    while token_index < tokens.len() {
+        let token = tokens[token_index].clone()
+        match find_active_delivery_index_by_token(deliveries, token) {
+            Option.Some(index) => delivery_indices.push(index)
+            Option.None => return LockRenewal.LockLost
+        }
+        token_index += 1u64
+    }
+    let expirations = Vec.new<i64>()
+    let index = 0u64
+    while index < delivery_indices.len() {
+        let delivery_index = delivery_indices[index]
+        let expiration_ms = broker.now_ms + broker.lock_ms
+        deliveries[delivery_index].lock_expires_at_ms = expiration_ms
+        expirations.push(expiration_ms)
+        index += 1u64
+    }
+    LockRenewal.Renewed(expirations)
+}
+
+fn expire_in_flight_deliveries(mut deliveries: Vec<InFlightDelivery>, mut broker: Broker) {
+    let index = 0u64
+    while index < deliveries.len() {
+        if deliveries[index].lost_condition == "" {
+            let session_id = deliveries[index].message.session_id.clone()
+            let message_expires_at_ms = deliveries[index].message.expires_at_ms
+            let lock_expires_at_ms = deliveries[index].lock_expires_at_ms
+            let message_expired = message_expires_at_ms > 0i64 && message_expires_at_ms <= broker.now_ms
+            let lock_expired = session_id == "" && lock_expires_at_ms > 0i64 && lock_expires_at_ms <= broker.now_ms
+            if message_expired || lock_expired {
+                let entity_key = deliveries[index].entity.clone()
+                let message = deliveries[index].message.clone()
+                deliveries[index].lost_condition = MESSAGE_LOCK_LOST.clone()
+                if !message_expired {
+                    requeue_message(mut broker, entity_key, message, false)
+                }
+            }
+        }
+        index += 1u64
+    }
+}
+
+fn mark_link_deliveries_lost(mut deliveries: Vec<InFlightDelivery>, mut broker: Broker, channel: u16, link_handle: u32, condition: str) {
+    let index = 0u64
+    while index < deliveries.len() {
+        if deliveries[index].lost_condition == ""
+            && deliveries[index].channel == channel
+            && deliveries[index].link_handle == link_handle {
+            let entity_key = deliveries[index].entity.clone()
+            let message = deliveries[index].message.clone()
+            deliveries[index].lost_condition = condition.clone()
+            requeue_message(mut broker, entity_key, message, false)
+        }
+        index += 1u64
+    }
+}
+
+fn release_link_deliveries(mut deliveries: Vec<InFlightDelivery>, mut broker: Broker, channel: u16, link_handle: u32) {
+    let index = 0u64
+    while index < deliveries.len() {
+        if deliveries[index].channel == channel && deliveries[index].link_handle == link_handle {
+            let delivery = deliveries.swap_remove(index) ?? { break }
+            if delivery.lost_condition == "" {
+                requeue_message(mut broker, delivery.entity, delivery.message, false)
+            }
+        } else {
+            index += 1u64
+        }
+    }
+}
+
+fn release_connection_deliveries(mut deliveries: Vec<InFlightDelivery>, mut broker: Broker) {
+    let outstanding = std.mem.take(mut deliveries)
+    for delivery in move outstanding {
+        if delivery.lost_condition == "" {
+            requeue_message(mut broker, delivery.entity, delivery.message, false)
+        }
+    }
+}
+
+// ---- Delivery state unit tests -------------------------------------------
+
+fn delivery_test_message(id: u64, expires_at_ms: i64, session_id: str) -> StoredMsg {
+    StoredMsg {
+        id: id
+        payload: std.bytes.of_str("message")
+        delivery_count: 0u32
+        session_id: session_id.clone()
+        enqueued_ms: 0i64
+        expires_at_ms: expires_at_ms
+    }
+}
+
+test "settlement completes releases and dead-letters deliveries" {
+    let broker = new_broker_with(100i64, 100i64)
+    let completed = new_in_flight_delivery(0u16, 1u64, std.bytes.of_str("t1"), 0u32, "orders", delivery_test_message(1u64, 0i64, ""), 100i64)
+    let released = new_in_flight_delivery(0u16, 2u64, std.bytes.of_str("t2"), 0u32, "orders", delivery_test_message(2u64, 0i64, ""), 100i64)
+    let dead = new_in_flight_delivery(0u16, 3u64, std.bytes.of_str("t3"), 0u32, "orders", delivery_test_message(3u64, 0i64, ""), 100i64)
+    let deliveries = Vec.new<InFlightDelivery>()
+    deliveries.push(completed)
+    deliveries.push(released)
+    deliveries.push(dead)
+
+    match settle_delivery(mut deliveries, mut broker, 0u16, 1u64, DeliverySettlement.Complete) {
+        .Settled => {}
+        _ => assert false,
+    }
+    assert deliveries.len() == 2u64
+    assert queue_len(broker, "orders") == 0u64
+
+    match settle_delivery(mut deliveries, mut broker, 0u16, 2u64, DeliverySettlement.Release) {
+        .Settled => {}
+        _ => assert false,
+    }
+    match queue_len(broker, "orders") {
+        1u64 => {}
+        _ => assert false,
+    }
+    let requeued = peek_from(broker, "orders", 1u64, 1u64)
+    assert requeued.len() == 1u64
+    assert requeued[0].delivery_count == 1u32
+
+    match settle_delivery(mut deliveries, mut broker, 0u16, 3u64, DeliverySettlement.DeadLetter("bad", "invalid")) {
+        .Settled => {}
+        _ => assert false,
+    }
+    assert queue_len(broker, "orders/$$DeadLetterQueue") == 1u64
+}
+
+test "expired message lock requeues but TTL expiry drops the delivery" {
+    let broker = new_broker_with(100i64, 100i64)
+    touch(mut broker, 1000i64)
+    let deliveries = Vec.new<InFlightDelivery>()
+    deliveries.push(new_in_flight_delivery(0u16, 1u64, std.bytes.of_str("t1"), 0u32, "orders", delivery_test_message(1u64, 0i64, ""), 999i64))
+    deliveries.push(new_in_flight_delivery(0u16, 2u64, std.bytes.of_str("t2"), 0u32, "orders", delivery_test_message(2u64, 999i64, ""), 0i64))
+
+    expire_in_flight_deliveries(mut deliveries, mut broker)
+
+    assert deliveries[0].lost_condition == "com.microsoft:message-lock-lost"
+    assert deliveries[1].lost_condition == "com.microsoft:message-lock-lost"
+    let queued = peek_from(broker, "orders", 1u64, 10u64)
+    assert queued.len() == 1u64
+    assert queued[0].id == 1u64
+    assert queued[0].delivery_count == 1u32
+
+    match settle_delivery(mut deliveries, mut broker, 0u16, 1u64, DeliverySettlement.Complete) {
+        .LockLost(condition) => assert condition == "com.microsoft:message-lock-lost",
+        _ => assert false,
+    }
+}
+
+test "message lock renewal extends every active lease atomically" {
+    let broker = new_broker_with(100i64, 100i64)
+    touch(mut broker, 1000i64)
+    let deliveries = Vec.new<InFlightDelivery>()
+    deliveries.push(new_in_flight_delivery(0u16, 1u64, std.bytes.of_str("tag-one"), 0u32, "orders", delivery_test_message(1u64, 0i64, ""), 1050i64))
+
+    let tokens = Vec.new<Vec<u8>>()
+    tokens.push(canonical_lock_token(std.bytes.of_str("tag-one")))
+    match renew_message_locks(mut deliveries, broker, tokens) {
+        .Renewed(expirations) => {
+            assert expirations.len() == 1u64
+            assert expirations[0] == 1100i64
+            assert deliveries[0].lock_expires_at_ms == 1100i64
+        }
+        .LockLost => assert false,
+    }
+
+    let bad_tokens = Vec.new<Vec<u8>>()
+    bad_tokens.push(canonical_lock_token(std.bytes.of_str("tag-one")))
+    bad_tokens.push(std.bytes.of_str("unknown"))
+    touch(mut broker, 1010i64)
+    match renew_message_locks(mut deliveries, broker, bad_tokens) {
+        .Renewed(_) => assert false,
+        .LockLost => {}
+    }
+    assert deliveries[0].lock_expires_at_ms == 1100i64
+}
+
+test "link detach requeues active deliveries and drops lost ones" {
+    let broker = new_broker_with(100i64, 100i64)
+    let deliveries = Vec.new<InFlightDelivery>()
+    deliveries.push(new_in_flight_delivery(0u16, 1u64, std.bytes.of_str("t1"), 7u32, "orders", delivery_test_message(1u64, 0i64, ""), 100i64))
+    let lost_delivery = new_in_flight_delivery(0u16, 2u64, std.bytes.of_str("t2"), 7u32, "orders", delivery_test_message(2u64, 0i64, ""), 100i64)
+    lost_delivery.lost_condition = MESSAGE_LOCK_LOST.clone()
+    deliveries.push(lost_delivery)
+
+    release_link_deliveries(mut deliveries, mut broker, 0u16, 7u32)
+
+    assert deliveries.len() == 0u64
+    let queued = peek_from(broker, "orders", 1u64, 10u64)
+    assert queued.len() == 1u64
+    assert queued[0].id == 1u64
+}
+
+test "stale session owners cannot extend a new lease" {
+    let broker = new_broker_with(100i64, 100i64)
+    touch(mut broker, 1i64)
+    assert acquire_session(mut broker, "orders", "session-one", 1u64, 0u16, 0u32)
+    touch(mut broker, 110i64)
+    assert acquire_session(mut broker, "orders", "session-one", 2u64, 0u16, 0u32)
+    touch(mut broker, 120i64)
+    assert renew_session(mut broker, "orders", "session-one", 1u64) == 0i64
+    assert session_expiry_ms(broker, "orders", "session-one") == 210i64
+    assert renew_session(mut broker, "orders", "session-one", 2u64) == 220i64
+}

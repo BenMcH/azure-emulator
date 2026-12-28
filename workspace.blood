@@ -1,1 +1,1 @@
-Workspace { members: ["emulator", "queues", "appconfig", "files", "tables", "blob", "servicebus", "keyvault", "cosmos"] }
+Workspace { members: ["emulator", "httpwire", "queues", "appconfig", "files", "tables", "blob", "servicebus", "keyvault", "cosmos"] }

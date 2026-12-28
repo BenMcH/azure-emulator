@@ -7,7 +7,7 @@ struct Config {
     enabled: Vec<str>,
 }
 
-fn known(key: str) -> bool {
+fn known_setting(key: str) -> bool {
     if key == "SERVICES" || key == "KEYVAULT_CERT" || key == "KEYVAULT_KEY"
         || key == "SERVICEBUS_LOCK_MS" || key == "SERVICEBUS_SESSION_LOCK_MS" { return true }
     for name in "QUEUES,APPCONFIG,FILES,TABLES,BLOB,SERVICEBUS,KEYVAULT,COSMOS".split(",") {
@@ -16,57 +16,70 @@ fn known(key: str) -> bool {
     false
 }
 
-fn setting(cfg: Config, key: str, fallback: str) -> str needs { std.sys.Env } {
+fn setting(config: Config, key: str, fallback: str) -> str needs { std.sys.Env } {
     if std.sys.Env.var(key) is .Some(value) { return value }
-    match cfg.values.lookup(key) {
-        .Some(v) => v.clone(),
+    match config.values.lookup(key) {
+        .Some(value) => value.clone(),
         .None => fallback.clone(),
     }
 }
 
 fn load_config() -> Config needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
-    let cfg = Config { values: Map.new(), enabled: Vec.new() }
+    let config = Config { values: Map.new(), enabled: Vec.new() }
     if std.sys.Env.var("AZURE_EMULATOR_CONFIG") is .Some(path) {
         let text = try { std.sys.Fs.read_text(path)? } catch {
             _ => fail std.sys.io(.Invalid, "Cannot read configuration: $path"),
         }
-        for raw in text.lines() {
-            let line = raw.trim()
+        for entry in text.lines() {
+            let line = entry.trim()
             if line.len() == 0 || line.starts_with("#") { continue }
-            let at = line.find("=") ?? { fail std.sys.io(.Invalid, "Expected KEY=value in $path") }
-            let key = line[0..at].trim().clone()
-            let value = line[at + 1..line.len()].trim().clone()
-            if !known(key) || cfg.values.contains(key) || value.len() == 0 {
+            let separator = line.find("=") ?? { fail std.sys.io(.Invalid, "Expected KEY=value in $path") }
+            let key = line[0..separator].trim().clone()
+            let value = line[separator + 1..line.len()].trim().clone()
+            if !known_setting(key) || config.values.contains(key) || value.len() == 0 {
                 fail std.sys.io(.Invalid, "Unknown, duplicate or empty setting: $key")
             }
-            cfg.values.insert(key, value)
+            config.values.insert(key, value)
         }
     }
     let available = SERVICES.split(",")
-    for raw in setting(cfg, "SERVICES", SERVICES).split(",") {
-        let name = raw.trim().clone()
-        if !available.contains(name) || cfg.enabled.contains(name) {
+    for entry in setting(config, "SERVICES", SERVICES).split(",") {
+        let name = entry.trim().clone()
+        if !available.contains(name) || config.enabled.contains(name) {
             fail std.sys.io(.Invalid, "Unknown or duplicate service: $name")
         }
-        cfg.enabled.push(name)
+        config.enabled.push(name)
     }
-    if cfg.enabled.len() == 0 { fail std.sys.io(.Invalid, "No services selected") }
-    cfg
+    if config.enabled.len() == 0 { fail std.sys.io(.Invalid, "No services selected") }
+    config
 }
 
-fn duration(cfg: Config, key: str, fallback: i64) -> i64 needs { std.sys.Env } fails { std.sys.IoError } {
-    let ms = std.num.parse_i64(setting(cfg, key, std.text.show(fallback))) ?? 0i64
-    if ms <= 0 || ms > 2147483647 { fail std.sys.io(.Invalid, key.clone()) }
-    ms
+fn duration(config: Config, key: str, fallback: i64) -> i64 needs { std.sys.Env } fails { std.sys.IoError } {
+    let milliseconds = std.num.parse_i64(setting(config, key, std.text.show(fallback))) ?? 0i64
+    if milliseconds <= 0 || milliseconds > 2147483647 { fail std.sys.io(.Invalid, key.clone()) }
+    milliseconds
 }
 
-fn listen(cfg: Config, mut poll: std.sys.Poller, name: str, prefix: str, default_port: u64, index: u64) -> i32 needs { std.sys.Env, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
-    if !cfg.enabled.contains(name) { return -1 }
+fn listen(config: Config, mut poll: std.sys.Poller, name: str, prefix: str, default_port: u64) -> i32 needs { std.sys.Env, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    if !config.enabled.contains(name) { return -1 }
     let host_key = "${prefix}_HOST"
     let port_key = "${prefix}_PORT"
-    let address = setting(cfg, host_key, appconfig.env_or("EMULATOR_DEFAULT_HOST", "127.0.0.1"))
-    let .Some(host) = queues.parse_host(address) else { fail std.sys.io(.Invalid, host_key) }
-    let port = std.num.parse_u64(setting(cfg, port_key, std.text.show(default_port))) ?? 0u64
+    let address = setting(config, host_key, default_host())
+    let .Some(host) = parse_address(address) else { fail std.sys.io(.Invalid, host_key) }
+    let port = std.num.parse_u64(setting(config, port_key, std.text.show(default_port))) ?? 0u64
     if port == 0 || port > 65535 { fail std.sys.io(.Invalid, port_key) }
-    bind(mut poll, host, port, queues.LISTENER + index)?
+    bind(mut poll, host, port)?
+}
+
+fn default_host() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("EMULATOR_DEFAULT_HOST") {
+        .Some(address) => if address.len() > 0 { address } else { "127.0.0.1" },
+        .None => "127.0.0.1",
+    }
+}
+
+fn parse_address(address: str) -> Option<u32> {
+    if address == "localhost" { return .Some(2130706433) }
+    let parsed = std.sys.Ipv4Addr.parse(address.trim()) ?? { return .None }
+    .Some(std.sys.Ipv4Addr.bits(parsed))
 }

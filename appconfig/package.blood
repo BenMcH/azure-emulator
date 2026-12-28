@@ -1,4 +1,5 @@
 Package {
     name: "appconfig"
     entry: "appconfig.main"
+    deps: [Dep { name: "httpwire" }]
 }

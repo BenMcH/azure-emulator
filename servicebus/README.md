@@ -109,8 +109,9 @@ with ServiceBusClient.from_connection_string(CONN) as client:
 | File | Purpose |
 | --- | --- |
 | `codec.blood` | AMQP 1.0 value/frame encoder, decoder, message sections, annotation helpers |
-| `broker.blood` | In-memory queues, TTL/locks, topic fan-out, scheduled messages, session leases |
-| `server.blood` | Nonblocking poll event loop, AMQP sessions/links, CBS/management handlers, settlement |
+| `broker.blood` | In-memory queues, topic fan-out, scheduled messages and stored message records |
+| `delivery.blood` | Delivery state transitions: settlement, TTL expiry, message locks and session leases |
+| `server.blood` | Nonblocking poll event loop, AMQP sessions/links, CBS/management handlers, frame encoding |
 | `main.blood` | CLI/env port handling and startup |
 | `run.sh` | Standalone build-and-launch script |
 | `tests/` | `azure-servicebus` pytest integration tests |

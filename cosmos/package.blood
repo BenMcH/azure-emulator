@@ -1,4 +1,5 @@
 Package {
     name: "cosmos"
     entry: "cosmos.main"
+    deps: [Dep { name: "httpwire" }]
 }

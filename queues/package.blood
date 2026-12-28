@@ -2,4 +2,5 @@ Package {
     name: "queues"
     version: "0.1.0"
     entry: "queues.main"
+    deps: [Dep { name: "httpwire" }]
 }

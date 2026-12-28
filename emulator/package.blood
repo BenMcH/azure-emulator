@@ -1,1 +1,15 @@
-Package { name: "emulator", entry: "emulator.main", deps: [Dep { name: "queues" }, Dep { name: "appconfig" }, Dep { name: "files" }, Dep { name: "tables" }, Dep { name: "blob" }, Dep { name: "servicebus" }, Dep { name: "keyvault", allow_ffi: true }, Dep { name: "cosmos" }] }
+Package {
+    name: "emulator"
+    entry: "emulator.main"
+    deps: [
+        Dep { name: "httpwire" }
+        Dep { name: "queues" }
+        Dep { name: "appconfig" }
+        Dep { name: "files" }
+        Dep { name: "tables" }
+        Dep { name: "blob" }
+        Dep { name: "servicebus" }
+        Dep { name: "keyvault", allow_ffi: true }
+        Dep { name: "cosmos" }
+    ]
+}

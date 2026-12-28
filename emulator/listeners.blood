@@ -1,0 +1,46 @@
+namespace emulator
+
+// Listener tokens carry the actual descriptor above the range of client
+// tokens. Adding an endpoint never renumbers an existing listener.
+const LISTENER_BASE: u64 = 9223372036854775808
+
+struct Listeners {
+    queues: i32,
+    appconfig: i32,
+    files: i32,
+    tables: i32,
+    blob: i32,
+    servicebus: i32,
+    keyvault: i32,
+    cosmos: i32,
+}
+
+fn open_listeners(config: Config, mut poll: std.sys.Poller) -> Listeners needs { std.sys.Env, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    Listeners {
+        queues: listen(config, mut poll, "queues", "QUEUES", 10001)?,
+        appconfig: listen(config, mut poll, "appconfig", "APPCONFIG", 18082)?,
+        files: listen(config, mut poll, "files", "FILES", 10003)?,
+        tables: listen(config, mut poll, "tables", "TABLES", 10002)?,
+        blob: listen(config, mut poll, "blob", "BLOB", 10000)?,
+        servicebus: listen(config, mut poll, "servicebus", "SERVICEBUS", 5672)?,
+        keyvault: listen(config, mut poll, "keyvault", "KEYVAULT", 8443)?,
+        cosmos: listen(config, mut poll, "cosmos", "COSMOS", 8081)?,
+    }
+}
+
+fn bind(mut poll: std.sys.Poller, host: u32, port: u64) -> i32 needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let address = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(host), port.to_u16())
+    let socket = std.sys.Net.listen(address, std.sys.ListenOptions { reuse_addr: true })?
+    let listener = socket.borrow().raw_fd()
+    let token = std.sys.Token { raw: LISTENER_BASE + listener.to_u64() }
+    let failure: Option<std.sys.IoError> = try {
+        std.sys.Net.set_nonblocking(socket, true)?
+        std.sys.Poll.register(mut poll, listener, token, std.sys.Interest.of(.Readable))?
+        .None
+    } catch { error => .Some(error) }
+    if failure is .Some(error) {
+        std.sys.Net.close_quiet(move socket)
+        fail error
+    }
+    std.os.into_raw(move socket)
+}

@@ -2,18 +2,6 @@ namespace servicebus
 
 // ---- Server model ---------------------------------------------------------
 
-struct InFlight {
-    channel: u16
-    delivery_id: u64
-    delivery_tag: Vec<u8>
-    link_handle: u32
-    entity: str
-    msg: StoredMsg
-    lock_expires_at_ms: i64
-    released: bool
-    lost_condition: str
-}
-
 struct LinkState {
     handle: u32
     name: str
@@ -52,7 +40,7 @@ struct Conn {
     closed: bool
     closing: bool
     sessions: Vec<SessionState>
-    unsettled: Vec<InFlight>
+    unsettled: Vec<InFlightDelivery>
     next_tag: u64
 }
 
@@ -67,7 +55,7 @@ fn new_conn(raw: i32, id: u64) -> Conn {
         closed: false
         closing: false
         sessions: Vec.new<SessionState>()
-        unsettled: Vec.new<InFlight>()
+        unsettled: Vec.new<InFlightDelivery>()
         next_tag: 1u64
     }
 }
@@ -321,30 +309,6 @@ fn send_disposition_reply(mut c: Conn, channel: u16, delivery_id: u64, state: Va
     append_frame(mut c, channel, false, 0x15u64, reply, Vec.new<u8>())
 }
 
-fn uuid_token_from_tag(tag: Vec<u8>) -> Vec<u8> {
-    let out = Vec.with_capacity<u8>(16u64)
-    if tag.len() == 16u64 {
-        out.push(tag[3])
-        out.push(tag[2])
-        out.push(tag[1])
-        out.push(tag[0])
-        out.push(tag[5])
-        out.push(tag[4])
-        out.push(tag[7])
-        out.push(tag[6])
-        let j = 8u64
-        while j < 16u64 {
-            out.push(tag[j])
-            j += 1u64
-        }
-    } else {
-        for b in tag {
-            out.push(b)
-        }
-    }
-    out
-}
-
 fn send_accepted_disposition(mut c: Conn, channel: u16, delivery_id: u64) {
     let st = Val.Described(Val.Ulong(0x24u64), Val.List(Vec.new<Val>()))
     let fields = Vec.with_capacity<Val>(6u64)
@@ -479,199 +443,170 @@ fn extract_lock_tokens(v: Option<Val>) -> Vec<Vec<u8>> {
     out
 }
 
-fn handle_mgmt_request(mut c: Conn, mut b: Broker, channel: u16, route: str, entity: str, payload: Vec<u8>) {
-    let raw = payload.clone()
-    let sec = parse_sections(raw) ?? { return }
-    let corr = sec_message_id(sec)
-    let op = match sec_app(sec, "operation") {
-        Option.Some(v) => val_text(v)
+fn handle_mgmt_request(mut connection: Conn, mut broker: Broker, channel: u16, route: str, entity: str, payload: Vec<u8>) {
+    let raw_payload = payload.clone()
+    let sections = parse_sections(raw_payload) ?? { return }
+    let correlation = sec_message_id(sections)
+    let operation = match sec_app(sections, "operation") {
+        Option.Some(value) => val_text(value)
         Option.None => ""
     }
-    if op == "put-token" {
-        let resp = build_response_message(corr, 200, "OK", Val.Null)
-        queue_response(mut c, channel, route, resp)
+    if operation == "put-token" {
+        let response = build_response_message(correlation, 200, "OK", Val.Null)
+        queue_response(mut connection, channel, route, response)
         return
     }
-    if op == "com.microsoft:peek-message" {
-        let from_seq = match sec_value_field(sec, "from-sequence-number") {
-            Option.Some(v) => field_u64(v)
+    if operation == "com.microsoft:peek-message" {
+        let from_sequence = match sec_value_field(sections, "from-sequence-number") {
+            Option.Some(value) => field_u64(value)
             Option.None => 1u64
         }
-        let max_count = match sec_value_field(sec, "message-count") {
-            Option.Some(v) => field_u64(v)
+        let max_count = match sec_value_field(sections, "message-count") {
+            Option.Some(value) => field_u64(value)
             Option.None => 1u64
         }
-        let msgs = peek_from(b, entity, from_seq, max_count)
-        let list = Vec.new<Val>()
-        for m in msgs {
-            let mp = Vec.new<(Val, Val)>()
-            let annotated = annotate_delivery(m.payload.clone(), m.id, m.enqueued_ms, 0i64, m.delivery_count)
-            mp.push((Val.Str("message"), Val.Binary(move annotated)))
-            list.push(Val.Map(move mp))
+        let messages = peek_from(broker, entity, from_sequence, max_count)
+        let message_values = Vec.new<Val>()
+        for message in messages {
+            let message_map = Vec.new<(Val, Val)>()
+            let annotated = annotate_delivery(message.payload.clone(), message.id, message.enqueued_ms, 0i64, message.delivery_count)
+            message_map.push((Val.Str("message"), Val.Binary(move annotated)))
+            message_values.push(Val.Map(move message_map))
         }
-        let pairs = Vec.new<(Val, Val)>()
-        pairs.push((Val.Str("messages"), Val.List(move list)))
-        let resp = build_response_message(corr, 200, "OK", Val.Map(move pairs))
-        queue_response(mut c, channel, route, resp)
+        let response_pairs = Vec.new<(Val, Val)>()
+        response_pairs.push((Val.Str("messages"), Val.List(move message_values)))
+        let response = build_response_message(correlation, 200, "OK", Val.Map(move response_pairs))
+        queue_response(mut connection, channel, route, response)
         return
     }
-    if op == "com.microsoft:renew-lock" {
-        let tokens = extract_lock_tokens(sec_value_field(sec, "lock-tokens"))
-        if tokens.len() == 0u64 {
-            let resp = build_error_response(corr, 400, "Missing lock tokens.", "com.microsoft:argument-error")
-            queue_response(mut c, channel, route, resp)
+    if operation == "com.microsoft:renew-lock" {
+        let lock_tokens = extract_lock_tokens(sec_value_field(sections, "lock-tokens"))
+        if lock_tokens.len() == 0u64 {
+            let response = build_error_response(correlation, 400, "Missing lock tokens.", "com.microsoft:argument-error")
+            queue_response(mut connection, channel, route, response)
             return
         }
-        let now = b.now_ms
-        let hits = Vec.new<u64>()
-        let invalid = false
-        let ti = 0u64
-        while ti < tokens.len() {
-            let tok = tokens[ti].clone()
-            let found: Option<u64> = Option.None
-            let ui = 0u64
-            while ui < c.unsettled.len() {
-                if !c.unsettled[ui].released && c.unsettled[ui].lost_condition == "" {
-                    let canon = uuid_token_from_tag(c.unsettled[ui].delivery_tag.clone())
-                    if canon == tok {
-                        found = Option.Some(ui)
-                        break
-                    }
-                }
-                ui += 1u64
+        match renew_message_locks(mut connection.unsettled, broker, lock_tokens) {
+            .LockLost => {
+                let response = build_error_response(correlation, 410, "The message lock has expired.", MESSAGE_LOCK_LOST)
+                queue_response(mut connection, channel, route, response)
             }
-            match found {
-                Option.Some(idx) => hits.push(idx)
-                Option.None => {
-                    invalid = true
-                    break
+            .Renewed(expirations_ms) => {
+                let expiration_values = Vec.new<Val>()
+                for expiration_ms in expirations_ms {
+                    expiration_values.push(Val.Timestamp(expiration_ms))
                 }
+                let response_pairs = Vec.new<(Val, Val)>()
+                response_pairs.push((Val.Str("expirations"), Val.List(move expiration_values)))
+                let response = build_response_message(correlation, 200, "OK", Val.Map(move response_pairs))
+                queue_response(mut connection, channel, route, response)
             }
-            ti += 1u64
         }
-        if invalid {
-            let resp = build_error_response(corr, 410, "The message lock has expired.", "com.microsoft:message-lock-lost")
-            queue_response(mut c, channel, route, resp)
-            return
-        }
-        let exps = Vec.new<Val>()
-        let hi = 0u64
-        while hi < hits.len() {
-            let idx = hits[hi]
-            let new_exp = now + b.lock_ms
-            c.unsettled[idx].lock_expires_at_ms = new_exp
-            exps.push(Val.Timestamp(new_exp))
-            hi += 1u64
-        }
-        let pairs = Vec.new<(Val, Val)>()
-        pairs.push((Val.Str("expirations"), Val.List(move exps)))
-        let resp = build_response_message(corr, 200, "OK", Val.Map(move pairs))
-        queue_response(mut c, channel, route, resp)
         return
     }
-    if op == "com.microsoft:renew-session-lock" {
-        let sid = match sec_value_field(sec, "session-id") {
-            Option.Some(v) => val_text(v)
+    if operation == "com.microsoft:renew-session-lock" {
+        let session_id = match sec_value_field(sections, "session-id") {
+            Option.Some(value) => val_text(value)
             Option.None => ""
         }
-        let exp = renew_session(mut b, entity, sid, c.id)
-        if exp <= 0i64 {
-            let resp = build_error_response(corr, 410, "The session lock has expired.", "com.microsoft:session-lock-lost")
-            queue_response(mut c, channel, route, resp)
+        let expiration_ms = renew_session(mut broker, entity, session_id, connection.id)
+        if expiration_ms <= 0i64 {
+            let response = build_error_response(correlation, 410, "The session lock has expired.", SESSION_LOCK_LOST)
+            queue_response(mut connection, channel, route, response)
             return
         }
-        let pairs = Vec.new<(Val, Val)>()
-        pairs.push((Val.Str("expiration"), Val.Timestamp(exp)))
-        let resp = build_response_message(corr, 200, "OK", Val.Map(move pairs))
-        queue_response(mut c, channel, route, resp)
+        let response_pairs = Vec.new<(Val, Val)>()
+        response_pairs.push((Val.Str("expiration"), Val.Timestamp(expiration_ms)))
+        let response = build_response_message(correlation, 200, "OK", Val.Map(move response_pairs))
+        queue_response(mut connection, channel, route, response)
         return
     }
-    if op == "com.microsoft:update-disposition" {
-        let tokens = extract_lock_tokens(sec_value_field(sec, "lock-tokens"))
-        let status = match sec_value_field(sec, "disposition-status") {
-            Option.Some(v) => val_text(v)
+    if operation == "com.microsoft:update-disposition" {
+        let lock_tokens = extract_lock_tokens(sec_value_field(sections, "lock-tokens"))
+        let disposition_status = match sec_value_field(sections, "disposition-status") {
+            Option.Some(value) => val_text(value)
             Option.None => ""
         }
-        let dl_reason = match sec_value_field(sec, "deadletter-reason") {
-            Option.Some(v) => val_text(v)
+        let dead_letter_reason = match sec_value_field(sections, "deadletter-reason") {
+            Option.Some(value) => val_text(value)
             Option.None => ""
         }
-        let dl_desc = match sec_value_field(sec, "deadletter-description") {
-            Option.Some(v) => val_text(v)
+        let dead_letter_description = match sec_value_field(sections, "deadletter-description") {
+            Option.Some(value) => val_text(value)
             Option.None => ""
         }
-        let sid = match sec_value_field(sec, "session-id") {
-            Option.Some(v) => val_text(v)
+        let session_id = match sec_value_field(sections, "session-id") {
+            Option.Some(value) => val_text(value)
             Option.None => ""
         }
-        if tokens.len() == 0u64 {
-            let resp = build_error_response(corr, 400, "Missing lock tokens.", "com.microsoft:argument-error")
-            queue_response(mut c, channel, route, resp)
+        if lock_tokens.len() == 0u64 {
+            let response = build_error_response(correlation, 400, "Missing lock tokens.", "com.microsoft:argument-error")
+            queue_response(mut connection, channel, route, response)
             return
         }
-        let ti = 0u64
-        while ti < tokens.len() {
-            let tok = tokens[ti].clone()
-            let found: Option<u64> = Option.None
-            let ui = 0u64
-            while ui < c.unsettled.len() {
-                let canon = uuid_token_from_tag(c.unsettled[ui].delivery_tag.clone())
-                if canon == tok {
-                    found = Option.Some(ui)
-                    break
-                }
-                ui += 1u64
-            }
-            match found {
-                Option.None => {
-                    let cond = if sid != "" { "com.microsoft:session-lock-lost" } else { "com.microsoft:message-lock-lost" }
-                    let resp = build_error_response(corr, 410, "The lock has expired.", cond)
-                    queue_response(mut c, channel, route, resp)
+        let token_index = 0u64
+        while token_index < lock_tokens.len() {
+            let token = lock_tokens[token_index].clone()
+            match token_lock_state(connection.unsettled, token.clone()) {
+                .Missing => {
+                    let condition = if session_id != "" { SESSION_LOCK_LOST } else { MESSAGE_LOCK_LOST }
+                    let response = build_error_response(correlation, 410, "The lock has expired.", condition)
+                    queue_response(mut connection, channel, route, response)
                     return
                 }
-                Option.Some(idx) => {
-                    if c.unsettled[idx].released || c.unsettled[idx].lost_condition != "" {
-                        let cond = if c.unsettled[idx].lost_condition != "" { c.unsettled[idx].lost_condition.clone() } else if sid != "" { "com.microsoft:session-lock-lost" } else { "com.microsoft:message-lock-lost" }
-                        let resp = build_error_response(corr, 410, "The lock has expired.", cond)
-                        queue_response(mut c, channel, route, resp)
-                        return
-                    }
-                    if status == "completed" {
-                        let _removed = c.unsettled.swap_remove(idx) ?? { break }
-                    } else if status == "abandoned" || status == "defered" {
-                        let inf = c.unsettled.swap_remove(idx) ?? { break }
-                        requeue(mut b, inf.entity, inf.msg, false)
-                    } else if status == "suspended" {
-                        let inf = c.unsettled.swap_remove(idx) ?? { break }
-                        dead_letter(mut b, inf.entity, inf.msg, dl_reason.clone(), dl_desc.clone())
-                    } else {
-                        let resp = build_error_response(corr, 400, "Unknown disposition status.", "com.microsoft:argument-error")
-                        queue_response(mut c, channel, route, resp)
-                        return
-                    }
+                .Lost(lost_condition) => {
+                    let response = build_error_response(correlation, 410, "The lock has expired.", lost_condition)
+                    queue_response(mut connection, channel, route, response)
+                    return
+                }
+                .Active => {}
+            }
+            let settlement = if disposition_status == "completed" {
+                DeliverySettlement.Complete
+            } else if disposition_status == "abandoned" || disposition_status == "defered" {
+                DeliverySettlement.Release
+            } else if disposition_status == "suspended" {
+                DeliverySettlement.DeadLetter(dead_letter_reason.clone(), dead_letter_description.clone())
+            } else {
+                let response = build_error_response(correlation, 400, "Unknown disposition status.", "com.microsoft:argument-error")
+                queue_response(mut connection, channel, route, response)
+                return
+            }
+            match settle_delivery_by_token(mut connection.unsettled, mut broker, token, settlement) {
+                .Settled => {}
+                .Missing => {
+                    let condition = if session_id != "" { SESSION_LOCK_LOST } else { MESSAGE_LOCK_LOST }
+                    let response = build_error_response(correlation, 410, "The lock has expired.", condition)
+                    queue_response(mut connection, channel, route, response)
+                    return
+                }
+                .LockLost(lost_condition) => {
+                    let response = build_error_response(correlation, 410, "The lock has expired.", lost_condition)
+                    queue_response(mut connection, channel, route, response)
+                    return
                 }
             }
-            ti += 1u64
+            token_index += 1u64
         }
-        let pairs = Vec.new<(Val, Val)>()
-        let resp = build_response_message(corr, 200, "OK", Val.Map(move pairs))
-        queue_response(mut c, channel, route, resp)
+        let response_pairs = Vec.new<(Val, Val)>()
+        let response = build_response_message(correlation, 200, "OK", Val.Map(move response_pairs))
+        queue_response(mut connection, channel, route, response)
         return
     }
-    if op == "com.microsoft:schedule-message" {
-        let ids = Vec.new<Val>()
-        match sec_value_field(sec, "messages") {
-            Option.Some(v) => {
-                match v {
-                    Val.List(items) => {
-                        for it in items {
-                            match map_get(it.clone(), "message") {
-                                Option.Some(rawv) => {
-                                    match rawv {
-                                        Val.Binary(raw) => {
-                                            let due = scheduled_due_ms(raw.clone()) ?? 0i64
-                                            let id = schedule_message(mut b, entity, raw, due)
-                                            ids.push(Val.Long(id.to_i64()))
+    if operation == "com.microsoft:schedule-message" {
+        let sequence_numbers = Vec.new<Val>()
+        match sec_value_field(sections, "messages") {
+            Option.Some(value) => {
+                match value {
+                    Val.List(messages) => {
+                        for message_entry in messages {
+                            match map_get(message_entry.clone(), "message") {
+                                Option.Some(raw_value) => {
+                                    match raw_value {
+                                        Val.Binary(raw_message) => {
+                                            let due_ms = scheduled_due_ms(raw_message.clone()) ?? 0i64
+                                            let id = schedule_message(mut broker, entity, raw_message, due_ms)
+                                            sequence_numbers.push(Val.Long(id.to_i64()))
                                         }
                                         _ => {}
                                     }
@@ -685,29 +620,29 @@ fn handle_mgmt_request(mut c: Conn, mut b: Broker, channel: u16, route: str, ent
             }
             Option.None => {}
         }
-        let pairs = Vec.new<(Val, Val)>()
-        pairs.push((Val.Str("sequence-numbers"), Val.List(move ids)))
-        let resp = build_response_message(corr, 200, "OK", Val.Map(move pairs))
-        queue_response(mut c, channel, route, resp)
+        let response_pairs = Vec.new<(Val, Val)>()
+        response_pairs.push((Val.Str("sequence-numbers"), Val.List(move sequence_numbers)))
+        let response = build_response_message(correlation, 200, "OK", Val.Map(move response_pairs))
+        queue_response(mut connection, channel, route, response)
         return
     }
-    if op == "com.microsoft:cancel-scheduled-message" {
-        match sec_value_field(sec, "sequence-numbers") {
-            Option.Some(v) => {
-                match v {
-                    Val.List(items) => {
-                        for it in items {
-                            let sn_opt = val_as_u64(it)
-                            if sn_opt is .Some(sn) {
-                                let _ = cancel_scheduled(mut b, sn)
+    if operation == "com.microsoft:cancel-scheduled-message" {
+        match sec_value_field(sections, "sequence-numbers") {
+            Option.Some(value) => {
+                match value {
+                    Val.List(sequence_values) => {
+                        for sequence_value in sequence_values {
+                            let parsed_sequence = val_as_u64(sequence_value)
+                            if parsed_sequence is .Some(sequence_number) {
+                                let _ = cancel_scheduled(mut broker, sequence_number)
                             }
                         }
                     }
-                    Val.Array(items) => {
-                        for it in items {
-                            let sn_opt = val_as_u64(it)
-                            if sn_opt is .Some(sn) {
-                                let _ = cancel_scheduled(mut b, sn)
+                    Val.Array(sequence_values) => {
+                        for sequence_value in sequence_values {
+                            let parsed_sequence = val_as_u64(sequence_value)
+                            if parsed_sequence is .Some(sequence_number) {
+                                let _ = cancel_scheduled(mut broker, sequence_number)
                             }
                         }
                     }
@@ -716,15 +651,15 @@ fn handle_mgmt_request(mut c: Conn, mut b: Broker, channel: u16, route: str, ent
             }
             Option.None => {}
         }
-        let pairs = Vec.new<(Val, Val)>()
-        let resp = build_response_message(corr, 200, "OK", Val.Map(move pairs))
-        queue_response(mut c, channel, route, resp)
+        let response_pairs = Vec.new<(Val, Val)>()
+        let response = build_response_message(correlation, 200, "OK", Val.Map(move response_pairs))
+        queue_response(mut connection, channel, route, response)
         return
     }
     // Default management success with an empty map body.
-    let pairs = Vec.new<(Val, Val)>()
-    let resp = build_response_message(corr, 200, "OK", Val.Map(move pairs))
-    queue_response(mut c, channel, route, resp)
+    let response_pairs = Vec.new<(Val, Val)>()
+    let response = build_response_message(correlation, 200, "OK", Val.Map(move response_pairs))
+    queue_response(mut connection, channel, route, response)
 }
 
 // ---- Incoming transfer handling ------------------------------------------
@@ -835,63 +770,23 @@ fn rejected_details(inner: Val) -> (str, str) {
     (reason, desc)
 }
 
-fn settle_one(mut c: Conn, mut b: Broker, channel: u16, delivery_id: u64, outcome: u64, modified: Val) -> str {
-    let idx_opt = {
-        let found: Option<u64> = Option.None
-        let i: u64 = 0u64
-        while i < c.unsettled.len() {
-            if c.unsettled[i].channel == channel && c.unsettled[i].delivery_id == delivery_id {
-                found = Option.Some(i)
-                break
-            }
-            i = i + 1u64
-        }
-        found
-    }
-    let idx = match idx_opt {
-        Option.Some(v) => v
-        Option.None => return "com.microsoft:message-lock-lost"
-    }
-    let inf = c.unsettled.swap_remove(idx) ?? { return "com.microsoft:message-lock-lost" }
-    if inf.released || inf.lost_condition != "" {
-        if inf.lost_condition != "" { return inf.lost_condition }
-        return "com.microsoft:message-lock-lost"
-    }
-    if outcome == 0x24u64 {
-        // accepted: complete, drop
-        return ""
-    }
-    if outcome == 0x25u64 {
-        let details = rejected_details(modified.clone())
-        dead_letter(mut b, inf.entity, inf.msg, details.0, details.1)
-        return ""
-    }
-    if outcome == 0x27u64 {
-        requeue(mut b, inf.entity, inf.msg, false)
-        return ""
-    }
-    // Released or unknown: make available again.
-    requeue(mut b, inf.entity, inf.msg, false)
-    ""
-}
-
-fn handle_disposition(mut c: Conn, mut b: Broker, channel: u16, fields: Vec<Val>) {
+fn handle_disposition(mut connection: Conn, mut broker: Broker, channel: u16, fields: Vec<Val>) {
     if !field_bool(fld(fields, 0u64)) { return }
-    let first = field_u64(fld(fields, 1u64))
-    let last_v = fld(fields, 2u64)
-    let last = match val_as_u64(last_v) {
-        Option.Some(v) => v
-        Option.None => first
+    let first_delivery_id = field_u64(fld(fields, 1u64))
+    let last_value = fld(fields, 2u64)
+    let last_delivery_id = match val_as_u64(last_value) {
+        Option.Some(value) => value
+        Option.None => first_delivery_id
     }
     let settled_in = field_bool(fld(fields, 3u64))
-    let state = fld(fields, 4u64)
-    let outcome: u64 = 0x26u64
+    let outcome_state = fld(fields, 4u64)
+    let outcome_code: u64 = 0x26u64
     let modified: Val = Val.Null
-    match state.clone() {
-        Val.Described(d, inner) => {
-            outcome = match d {
-                Val.Ulong(u) => u,
-                Val.Uint(u) => u.to_u64(),
+    match outcome_state.clone() {
+        Val.Described(descriptor, inner) => {
+            outcome_code = match descriptor {
+                Val.Ulong(code) => code,
+                Val.Uint(code) => code.to_u64(),
                 _ => 0x26u64
             }
             modified = inner
@@ -899,151 +794,140 @@ fn handle_disposition(mut c: Conn, mut b: Broker, channel: u16, fields: Vec<Val>
         _ => {}
     }
     // A disposition range can contain gaps. Only visit outstanding deliveries.
-    let ids = Vec.new<u64>()
-    if first == last {
-        ids.push(first)
+    let delivery_ids = Vec.new<u64>()
+    if first_delivery_id == last_delivery_id {
+        delivery_ids.push(first_delivery_id)
     } else {
-        for delivery in c.unsettled {
-            if delivery.channel == channel && delivery.delivery_id >= first && delivery.delivery_id <= last {
-                ids.push(delivery.delivery_id)
+        for delivery in connection.unsettled {
+            if delivery.channel == channel
+                && delivery.delivery_id >= first_delivery_id
+                && delivery.delivery_id <= last_delivery_id {
+                delivery_ids.push(delivery.delivery_id)
             }
         }
     }
-    for id in ids {
-        let lost = settle_one(mut c, mut b, channel, id, outcome, modified.clone())
+    for delivery_id in delivery_ids {
+        let settlement = if outcome_code == 0x24u64 {
+            DeliverySettlement.Complete
+        } else if outcome_code == 0x25u64 {
+            let details = rejected_details(modified.clone())
+            DeliverySettlement.DeadLetter(details.0, details.1)
+        } else {
+            DeliverySettlement.Release
+        }
+        let result = settle_delivery(mut connection.unsettled, mut broker, channel, delivery_id, settlement)
+        let lost_condition = match result {
+            .Settled => ""
+            .Missing => MESSAGE_LOCK_LOST.clone()
+            .LockLost(condition) => condition
+        }
         if !settled_in {
-            let reply_state = if lost != "" {
-                rejected_error_state(lost, "The message lock has expired.")
-            } else if outcome == 0x25u64 {
+            let reply_state = if lost_condition != "" {
+                rejected_error_state(lost_condition, "The message lock has expired.")
+            } else if outcome_code == 0x25u64 {
                 rejected_ok_state()
-            } else if outcome == 0x24u64 {
+            } else if outcome_code == 0x24u64 {
                 accepted_state()
             } else {
-                state.clone()
+                outcome_state.clone()
             }
-            send_disposition_reply(mut c, channel, id, reply_state)
+            send_disposition_reply(mut connection, channel, delivery_id, reply_state)
         }
-
     }
 }
 
 // ---- Pump outgoing deliveries --------------------------------------------
 
-fn expire_inflight(mut c: Conn, mut b: Broker) {
-    let i = 0u64
-    while i < c.unsettled.len() {
-        if !c.unsettled[i].released {
-            let sid = c.unsettled[i].msg.session_id.clone()
-            let msg_exp = c.unsettled[i].msg.expires_at_ms
-            let lock_exp = c.unsettled[i].lock_expires_at_ms
-            let ttl_expired = msg_exp > 0i64 && msg_exp <= b.now_ms
-            let lock_expired = sid == "" && lock_exp > 0i64 && lock_exp <= b.now_ms
-            if ttl_expired || lock_expired {
-                let entity = c.unsettled[i].entity.clone()
-                let msg = c.unsettled[i].msg.clone()
-                c.unsettled[i].released = true
-                c.unsettled[i].lost_condition = "com.microsoft:message-lock-lost".clone()
-                if !ttl_expired {
-                    requeue(mut b, entity, msg, false)
-                }
-            }
-        }
-        i += 1u64
-    }
-}
-
-fn expire_session_links(mut c: Conn, mut b: Broker) -> Vec<Vec<u8>> {
+fn expire_session_links(mut connection: Conn, mut broker: Broker) -> Vec<Vec<u8>> {
     let frames = Vec.new<Vec<u8>>()
-    let lost = Vec.new<(u16, u32)>()
-    let conn_id = c.id
-    let si = 0u64
-    while si < c.sessions.len() {
-        let ch = c.sessions[si].channel
-        let li = 0u64
-        while li < c.sessions[si].links.len() {
-            if !c.sessions[si].links[li].detached && c.sessions[si].links[li].is_session {
-                let entity = c.sessions[si].links[li].entity.clone()
-                let sid = c.sessions[si].links[li].session_filter.clone()
-                let h = c.sessions[si].links[li].handle
-                if entity != "" && sid != "" {
-                    if !session_owned_by(b, entity.clone(), sid.clone(), conn_id, ch, h) {
-                        lost.push((ch, h))
+    let lost_links = Vec.new<(u16, u32)>()
+    let connection_id = connection.id
+    let session_index = 0u64
+    while session_index < connection.sessions.len() {
+        let channel = connection.sessions[session_index].channel
+        let link_index = 0u64
+        while link_index < connection.sessions[session_index].links.len() {
+            if !connection.sessions[session_index].links[link_index].detached
+                && connection.sessions[session_index].links[link_index].is_session {
+                let entity_key = connection.sessions[session_index].links[link_index].entity.clone()
+                let session_id = connection.sessions[session_index].links[link_index].session_filter.clone()
+                let link_handle = connection.sessions[session_index].links[link_index].handle
+                if entity_key != "" && session_id != "" {
+                    if !session_owned_by(broker, entity_key.clone(), session_id.clone(), connection_id, channel, link_handle) {
+                        lost_links.push((channel, link_handle))
                     }
                 }
             }
-            li += 1u64
+            link_index += 1u64
         }
-        si += 1u64
+        session_index += 1u64
     }
-    let k = 0u64
-    while k < lost.len() {
-        let ch = lost[k].0
-        let h = lost[k].1
-        match find_session_idx(c, ch) {
-            Option.Some(sidx) => {
-                match find_link_idx(c.sessions[sidx], h) {
-                    Option.Some(lidx) => {
-                        c.sessions[sidx].links[lidx].detached = true
+    let lost_index = 0u64
+    while lost_index < lost_links.len() {
+        let channel = lost_links[lost_index].0
+        let link_handle = lost_links[lost_index].1
+        match find_session_idx(connection, channel) {
+            Option.Some(session_index) => {
+                match find_link_idx(connection.sessions[session_index], link_handle) {
+                    Option.Some(link_index) => {
+                        connection.sessions[session_index].links[link_index].detached = true
                     }
                     Option.None => {}
                 }
             }
             Option.None => {}
         }
-        let ui = 0u64
-        while ui < c.unsettled.len() {
-            if !c.unsettled[ui].released && c.unsettled[ui].channel == ch && c.unsettled[ui].link_handle == h {
-                let ent = c.unsettled[ui].entity.clone()
-                let msg = c.unsettled[ui].msg.clone()
-                c.unsettled[ui].released = true
-                c.unsettled[ui].lost_condition = "com.microsoft:session-lock-lost".clone()
-                requeue(mut b, ent, msg, false)
-            }
-            ui += 1u64
-        }
-        let out = Vec.new<Val>()
-        out.push(Val.Uint(h))
-        out.push(Val.Bool(true))
-        out.push(error_value("com.microsoft:session-lock-lost", "The session lock has expired."))
-        frames.push(encode_performative(0x16u64, out, Vec.new<u8>(), ch, false))
-        k += 1u64
+        mark_link_deliveries_lost(
+            mut connection.unsettled,
+            mut broker,
+            channel,
+            link_handle,
+            SESSION_LOCK_LOST,
+        )
+        let detach_fields = Vec.new<Val>()
+        detach_fields.push(Val.Uint(link_handle))
+        detach_fields.push(Val.Bool(true))
+        detach_fields.push(error_value(SESSION_LOCK_LOST, "The session lock has expired."))
+        frames.push(encode_performative(0x16u64, detach_fields, Vec.new<u8>(), channel, false))
+        lost_index += 1u64
     }
     frames
 }
 
-fn pump_conn(mut c: Conn, mut b: Broker) {
-    expire_inflight(mut c, mut b)
-    let session_frames = expire_session_links(mut c, mut b)
+fn pump_conn(mut connection: Conn, mut broker: Broker) {
+    expire_in_flight_deliveries(mut connection.unsettled, mut broker)
+    let session_frames = expire_session_links(mut connection, mut broker)
     let frames = Vec.new<Vec<u8>>()
-    let incoming = Vec.new<InFlight>()
-    let conn_id = c.id
-    for s in mut c.sessions {
-        let ch = s.channel
-        let li: u64 = 0u64
-        while li < s.links.len() {
-            if !s.links[li].detached && s.links[li].role_client {
-                let h = s.links[li].handle
-                let is_cbs = s.links[li].is_cbs
-                let is_mgmt = s.links[li].is_mgmt
-                let entity = s.links[li].entity.clone()
+    let incoming = Vec.new<InFlightDelivery>()
+    let connection_id = connection.id
+    for session_state in mut connection.sessions {
+        let channel = session_state.channel
+        let link_index = 0u64
+        while link_index < session_state.links.len() {
+            if !session_state.links[link_index].detached && session_state.links[link_index].role_client {
+                let link_handle = session_state.links[link_index].handle
+                let is_cbs = session_state.links[link_index].is_cbs
+                let is_mgmt = session_state.links[link_index].is_mgmt
+                let entity_key = session_state.links[link_index].entity.clone()
                 // direct responses (CBS / management) always go settled
-                while s.links[li].pending.len() > 0u64 && s.links[li].credit > 0u32 {
-                    let payload = s.links[li].pending.remove(0u64) ?? { break }
-                    let did = s.next_out_id
-                    s.next_out_id = s.next_out_id + 1u64
-                    let tag = make_bytes_16(did + 1000000u64)
-                    let fields = transfer_fields(h, did, tag, true)
-                    frames.push(encode_performative(0x14u64, fields, payload, ch, false))
-                    s.links[li].credit = s.links[li].credit - 1u32
+                while session_state.links[link_index].pending.len() > 0u64
+                    && session_state.links[link_index].credit > 0u32 {
+                    let payload = session_state.links[link_index].pending.remove(0u64) ?? { break }
+                    let delivery_id = session_state.next_out_id
+                    session_state.next_out_id = session_state.next_out_id + 1u64
+                    let delivery_tag = make_bytes_16(delivery_id + 1000000u64)
+                    let transfer = transfer_fields(link_handle, delivery_id, delivery_tag, true)
+                    frames.push(encode_performative(0x14u64, transfer, payload, channel, false))
+                    session_state.links[link_index].credit = session_state.links[link_index].credit - 1u32
                 }
-                if !is_cbs && !is_mgmt && entity != "" {
-                    let is_sess = s.links[li].is_session
-                    while s.links[li].credit > 0u32 {
-                        if is_sess && s.links[li].session_filter == "" {
-                            match choose_available_session(b, entity.clone()) {
-                                Option.Some(sid) => {
-                                    if acquire_session(mut b, entity.clone(), sid.clone(), conn_id, ch, h) {
-                                        s.links[li].session_filter = sid.clone()
+                if !is_cbs && !is_mgmt && entity_key != "" {
+                    let is_session_link = session_state.links[link_index].is_session
+                    while session_state.links[link_index].credit > 0u64 {
+                        if is_session_link && session_state.links[link_index].session_filter == "" {
+                            match choose_available_session(broker, entity_key.clone()) {
+                                Option.Some(session_id) => {
+                                    if acquire_session(mut broker, entity_key.clone(), session_id.clone(), connection_id, channel, link_handle) {
+                                        session_state.links[link_index].session_filter = session_id.clone()
                                     } else {
                                         break
                                     }
@@ -1051,51 +935,48 @@ fn pump_conn(mut c: Conn, mut b: Broker) {
                                 Option.None => { break }
                             }
                         }
-                        let sfilt = s.links[li].session_filter.clone()
-                        let maybe = pop_matching(mut b, entity.clone(), sfilt, is_sess)
-                        match maybe {
+                        let session_filter = session_state.links[link_index].session_filter.clone()
+                        let maybe_message = pop_matching(mut broker, entity_key.clone(), session_filter, is_session_link)
+                        match maybe_message {
                             Option.None => { break }
-                            Option.Some(msg) => {
-                                let is_session_msg = msg.session_id != ""
-                                let lock_until = if is_session_msg { 0i64 } else { b.now_ms + b.lock_ms }
-                                let out_payload = annotate_delivery(msg.payload.clone(), msg.id, msg.enqueued_ms, lock_until, msg.delivery_count)
-                                let did = s.next_out_id
-                                s.next_out_id = s.next_out_id + 1u64
-                                let tag = make_bytes_16(c.next_tag)
-                                c.next_tag = c.next_tag + 1u64
-                                let settle = s.links[li].outgoing_settle
-                                let fields = transfer_fields(h, did, tag.clone(), settle)
-                                frames.push(encode_performative(0x14u64, fields, out_payload, ch, false))
-                                s.links[li].credit = s.links[li].credit - 1u32
-                                if !settle {
-                                    incoming.push(InFlight {
-                                        channel: ch
-                                        delivery_id: did
-                                        delivery_tag: tag
-                                        link_handle: h
-                                        entity: entity.clone()
-                                        msg: move msg
-                                        lock_expires_at_ms: lock_until
-                                        released: false
-                                        lost_condition: "".clone()
-                                    })
+                            Option.Some(message) => {
+                                let lock_expires_at_ms = delivery_lock_deadline_ms(broker, message.session_id.clone())
+                                let outbound_payload = annotate_delivery(message.payload.clone(), message.id, message.enqueued_ms, lock_expires_at_ms, message.delivery_count)
+                                let delivery_id = session_state.next_out_id
+                                session_state.next_out_id = session_state.next_out_id + 1u64
+                                let delivery_tag = make_bytes_16(connection.next_tag)
+                                connection.next_tag = connection.next_tag + 1u64
+                                let settled = session_state.links[link_index].outgoing_settle
+                                let transfer = transfer_fields(link_handle, delivery_id, delivery_tag.clone(), settled)
+                                frames.push(encode_performative(0x14u64, transfer, outbound_payload, channel, false))
+                                session_state.links[link_index].credit = session_state.links[link_index].credit - 1u32
+                                if !settled {
+                                    incoming.push(new_in_flight_delivery(
+                                        channel,
+                                        delivery_id,
+                                        delivery_tag,
+                                        link_handle,
+                                        entity_key.clone(),
+                                        message,
+                                        lock_expires_at_ms,
+                                    ))
                                 }
                             }
                         }
                     }
                 }
             }
-            li = li + 1u64
+            link_index = link_index + 1u64
         }
     }
-    for f in frames {
-        c.outbuf.push_bytes(f.view_of())
+    for frame in frames {
+        connection.outbuf.push_bytes(frame.view_of())
     }
-    for f in session_frames {
-        c.outbuf.push_bytes(f.view_of())
+    for frame in session_frames {
+        connection.outbuf.push_bytes(frame.view_of())
     }
-    for inf in move incoming {
-        c.unsettled.push(move inf)
+    for delivery in move incoming {
+        connection.unsettled.push(move delivery)
     }
 }
 
@@ -1136,42 +1017,32 @@ fn handle_flow(mut c: Conn, channel: u16, fields: Vec<Val>) {
     }
 }
 
-fn handle_detach(mut c: Conn, mut b: Broker, channel: u16, fields: Vec<Val>) {
-    let handle = field_u32(fld(fields, 0u64))
+fn handle_detach(mut connection: Conn, mut broker: Broker, channel: u16, fields: Vec<Val>) {
+    let link_handle = field_u32(fld(fields, 0u64))
     let closed = field_bool(fld(fields, 1u64))
-    match find_session_idx(c, channel) {
-        Option.Some(si) => {
-            match find_link_idx(c.sessions[si], handle) {
-                Option.Some(li) => {
-                    let ent = c.sessions[si].links[li].entity.clone()
-                    let is_sess = c.sessions[si].links[li].is_session
-                    let sid = c.sessions[si].links[li].session_filter.clone()
-                    c.sessions[si].links[li].detached = true
-                    if is_sess && ent != "" && sid != "" {
-                        release_session(mut b, ent, sid, c.id, channel, handle)
+    match find_session_idx(connection, channel) {
+        Option.Some(session_index) => {
+            match find_link_idx(connection.sessions[session_index], link_handle) {
+                Option.Some(link_index) => {
+                    let entity_key = connection.sessions[session_index].links[link_index].entity.clone()
+                    let is_session_link = connection.sessions[session_index].links[link_index].is_session
+                    let session_id = connection.sessions[session_index].links[link_index].session_filter.clone()
+                    connection.sessions[session_index].links[link_index].detached = true
+                    if is_session_link && entity_key != "" && session_id != "" {
+                        release_session(mut broker, entity_key, session_id, connection.id, channel, link_handle)
                     }
-                    let k = 0u64
-                    while k < c.unsettled.len() {
-                        if c.unsettled[k].channel == channel && c.unsettled[k].link_handle == handle {
-                            let inf = c.unsettled.swap_remove(k) ?? { break }
-                            if !inf.released {
-                                requeue(mut b, inf.entity, inf.msg, false)
-                            }
-                        } else {
-                            k += 1u64
-                        }
-                    }
+                    release_link_deliveries(mut connection.unsettled, mut broker, channel, link_handle)
                 }
                 Option.None => {}
             }
         }
         Option.None => {}
     }
-    let out = Vec.with_capacity<Val>(3u64)
-    out.push(Val.Uint(handle))
-    out.push(Val.Bool(closed))
-    out.push(Val.Null)
-    append_frame(mut c, channel, false, 0x16u64, out, Vec.new<u8>())
+    let detach_fields = Vec.with_capacity<Val>(3u64)
+    detach_fields.push(Val.Uint(link_handle))
+    detach_fields.push(Val.Bool(closed))
+    detach_fields.push(Val.Null)
+    append_frame(mut connection, channel, false, 0x16u64, detach_fields, Vec.new<u8>())
 }
 
 fn handle_end(mut c: Conn, channel: u16) {
@@ -1266,65 +1137,67 @@ fn source_session_filter(source: Val) -> (bool, str) {
     }
 }
 
-fn handle_attach_dispatch(mut c: Conn, mut b: Broker, channel: u16, fields: Vec<Val>) {
-    let name_v = fld(fields, 0u64)
-    let handle = field_u32(fld(fields, 1u64))
-    let role = field_bool(fld(fields, 2u64))
+fn handle_attach_dispatch(mut connection: Conn, mut broker: Broker, channel: u16, fields: Vec<Val>) {
+    let link_name = fld(fields, 0u64)
+    let link_handle = field_u32(fld(fields, 1u64))
+    let role_client = field_bool(fld(fields, 2u64))
     let send_mode = field_u32(fld(fields, 3u64)).to_u8()
-    let rcv_mode = field_u32(fld(fields, 4u64)).to_u8()
+    let receive_mode = field_u32(fld(fields, 4u64)).to_u8()
     let source = fld(fields, 5u64)
     let target = fld(fields, 6u64)
-    let sess = if role { source_session_filter(source.clone()) } else { (false, "") }
-    let addr = if role { addr_of_terminus(source.clone()) } else { addr_of_terminus(target.clone()) }
-    let kind = route_kind(addr)
-    let entity = kind.0
-    let route = kind.1
-    let is_cbs = kind.2
-    let is_mgmt = kind.3
-    let outgoing_settle = if is_cbs || is_mgmt { true } else if rcv_mode == 0u8 { true } else { false }
-    if role && !is_cbs && !is_mgmt && entity != "" {
-        entity_attach(mut b, entity.clone())
+    let session_info = if role_client { source_session_filter(source.clone()) } else { (false, "") }
+    let address = if role_client { addr_of_terminus(source.clone()) } else { addr_of_terminus(target.clone()) }
+    let route_info = route_kind(address)
+    let entity_key = route_info.0
+    let route = route_info.1
+    let is_cbs = route_info.2
+    let is_mgmt = route_info.3
+    let outgoing_settle = if is_cbs || is_mgmt { true } else if receive_mode == 0u8 { true } else { false }
+    if role_client && !is_cbs && !is_mgmt && entity_key != "" {
+        entity_attach(mut broker, entity_key.clone())
     }
-    let chosen_sid = sess.1.clone()
+    let is_session_link = session_info.0
+    let requested_session_id = session_info.1
+    let chosen_session_id = requested_session_id.clone()
     let session_expiry = 0i64
-    if role && sess.0 && !is_cbs && !is_mgmt && entity != "" {
-        if sess.1 == "" {
-            match choose_available_session(b, entity.clone()) {
-                Option.Some(sid) => {
-                    if acquire_session(mut b, entity.clone(), sid.clone(), c.id, channel, handle) {
-                        chosen_sid = sid.clone()
-                        session_expiry = session_expiry_ms(b, entity.clone(), sid.clone())
+    if role_client && is_session_link && !is_cbs && !is_mgmt && entity_key != "" {
+        if requested_session_id == "" {
+            match choose_available_session(broker, entity_key.clone()) {
+                Option.Some(session_id) => {
+                    if acquire_session(mut broker, entity_key.clone(), session_id.clone(), connection.id, channel, link_handle) {
+                        chosen_session_id = session_id.clone()
+                        session_expiry = session_expiry_ms(broker, entity_key.clone(), session_id.clone())
                     }
                 }
                 Option.None => {}
             }
         } else {
-            if !acquire_session(mut b, entity.clone(), sess.1.clone(), c.id, channel, handle) {
-                send_attach_reject(mut c, channel, fields, role, outgoing_settle, "com.microsoft:session-cannot-be-locked", "The session cannot be locked by another receiver.")
+            if !acquire_session(mut broker, entity_key.clone(), requested_session_id.clone(), connection.id, channel, link_handle) {
+                send_attach_reject(mut connection, channel, fields, role_client, outgoing_settle, "com.microsoft:session-cannot-be-locked", "The session cannot be locked by another receiver.")
                 return
             }
-            session_expiry = session_expiry_ms(b, entity.clone(), sess.1.clone())
+            session_expiry = session_expiry_ms(broker, entity_key.clone(), requested_session_id.clone())
         }
     }
-    let si = match find_session_idx(c, channel) {
-        Option.Some(i) => i
+    let session_index = match find_session_idx(connection, channel) {
+        Option.Some(index) => index
         Option.None => {
-            c.sessions.push(SessionState { channel: channel, next_out_id: 0u64, links: Vec.new<LinkState>() })
-            c.sessions.len() - 1u64
+            connection.sessions.push(SessionState { channel: channel, next_out_id: 0u64, links: Vec.new<LinkState>() })
+            connection.sessions.len() - 1u64
         }
     }
     let link = LinkState {
-        handle: handle
-        name: val_text(name_v)
-        role_client: role
+        handle: link_handle
+        name: val_text(link_name)
+        role_client: role_client
         route: route
-        entity: entity.clone()
+        entity: entity_key.clone()
         is_cbs: is_cbs
         is_mgmt: is_mgmt
         credit: 0u32
         outgoing_settle: outgoing_settle
-        is_session: sess.0
-        session_filter: chosen_sid.clone()
+        is_session: is_session_link
+        session_filter: chosen_session_id.clone()
         pending: Vec.new<Vec<u8>>()
         partial: Vec.new<u8>()
         partial_active: false
@@ -1334,9 +1207,13 @@ fn handle_attach_dispatch(mut c: Conn, mut b: Broker, channel: u16, fields: Vec<
         partial_format: 0u64
         detached: false
     }
-    c.sessions[si].links.push(move link)
-    let sid_opt: Option<str> = if sess.0 && chosen_sid != "" { Option.Some(chosen_sid.clone()) } else { Option.None }
-    send_attach_response_ex(mut c, channel, fields, role, outgoing_settle, sid_opt, session_expiry)
+    connection.sessions[session_index].links.push(move link)
+    let chosen_session_option: Option<str> = if is_session_link && chosen_session_id != "" {
+        Option.Some(chosen_session_id.clone())
+    } else {
+        Option.None
+    }
+    send_attach_response_ex(mut connection, channel, fields, role_client, outgoing_settle, chosen_session_option, session_expiry)
     let _ = send_mode
 }
 
@@ -1462,42 +1339,37 @@ pub fn poll_timeout(s: Server) -> Option<u64> needs { std.sys.Clock } {
     .Some((deadline - now).to_u64() * 1000000u64)
 }
 
-pub fn pump(mut s: Server, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    if s.conns.len() == 0 && s.b.scheduled.len() == 0 && s.b.next_expiry == 0 { return }
-    let now = std.time.wall_ns() / 1000000i64
-    touch(mut s.b, now)
-    release_due(mut s.b, now)
-    purge_expired(mut s.b, now)
-    expire_sessions(mut s.b, now)
+pub fn pump(mut server: Server, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if server.conns.len() == 0 && server.b.scheduled.len() == 0 && server.b.next_expiry == 0 { return }
+    let now_ms = std.time.wall_ns() / 1000000i64
+    touch(mut server.b, now_ms)
+    release_due(mut server.b, now_ms)
+    purge_expired_messages(mut server.b, now_ms)
+    expire_sessions(mut server.b, now_ms)
     // Pump deliveries to every connection, then flush.
-    let ci: u64 = 0u64
-    while ci < s.conns.len() {
-        if !s.conns[ci].closed {
-            pump_conn(mut s.conns[ci], mut s.b)
-            flush_conn(mut s.conns[ci])
+    let connection_index: u64 = 0u64
+    while connection_index < server.conns.len() {
+        if !server.conns[connection_index].closed {
+            pump_conn(mut server.conns[connection_index], mut server.b)
+            flush_conn(mut server.conns[connection_index])
         }
-        ci = ci + 1u64
+        connection_index = connection_index + 1u64
     }
     // Clean up closed connections from the back.
-    let ri: u64 = s.conns.len()
-    while ri > 0u64 {
-        let j = ri - 1u64
-        if s.conns[j].closed {
-            let raw = s.conns[j].raw
-            release_conn_sessions(mut s.b, s.conns[j].id)
+    let remove_index: u64 = server.conns.len()
+    while remove_index > 0u64 {
+        let connection_index = remove_index - 1u64
+        if server.conns[connection_index].closed {
+            let raw = server.conns[connection_index].raw
+            release_connection_sessions(mut server.b, server.conns[connection_index].id)
             // Unsettled deliveries are released back to their entities.
-            for inf in s.conns[j].unsettled {
-                if !inf.released {
-                    requeue(mut s.b, inf.entity, inf.msg.clone(), false)
-                }
-            }
-            s.conns[j].unsettled.clear()
+            release_connection_deliveries(mut server.conns[connection_index].unsettled, mut server.b)
             std.sys.Poll.deregister(mut poller, raw) ?? ()
             std.sys.Net.close_quiet(std.os.from_raw(raw))
-            let removed = try { s.conns.swap_remove(j)? } catch { _ => { break } }
+            let removed = try { server.conns.swap_remove(connection_index)? } catch { _ => { break } }
             let _ = removed
         }
-        ri = ri - 1u64
+        remove_index = remove_index - 1u64
     }
 }
 

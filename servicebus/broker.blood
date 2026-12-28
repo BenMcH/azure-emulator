@@ -9,15 +9,6 @@ struct StoredMsg {
     expires_at_ms: i64
 }
 
-struct SessionLock {
-    entity: str
-    session_id: str
-    owner_conn: u64
-    owner_channel: u16
-    owner_handle: u32
-    expires_at_ms: i64
-}
-
 struct QueueState {
     msgs: Vec<StoredMsg>
 }
@@ -61,410 +52,218 @@ fn new_broker_with(lock_ms: i64, session_lock_ms: i64) -> Broker {
     }
 }
 
-fn touch(mut b: Broker, now_ms: i64) {
-    b.now_ms = now_ms
+fn touch(mut broker: Broker, now_ms: i64) {
+    broker.now_ms = now_ms
 }
 
-fn entity_attach(mut b: Broker, key: str) {
-    if !b.queues.contains(key) {
-        b.queues.insert(key.clone(), QueueState { msgs: Vec.new<StoredMsg>() })
+fn entity_attach(mut broker: Broker, entity_key: str) {
+    if !broker.queues.contains(entity_key) {
+        broker.queues.insert(entity_key.clone(), QueueState { msgs: Vec.new<StoredMsg>() })
     }
     // A subscription entity is named "<topic>/Subscriptions/<name>"; make sure
     // the parent topic knows this subscription exists.
-    if key.contains("/Subscriptions/") {
-        let idx = key.find("/Subscriptions/") ?? 0u64
-        let topic = key[0u64..idx].clone()
-        let known = b.topics.shift_remove(topic.clone()) ?? Vec.new<str>()
-        if !known.contains(key) {
-            known.push(key.clone())
+    if entity_key.contains("/Subscriptions/") {
+        let separator_index = entity_key.find("/Subscriptions/") ?? 0u64
+        let topic_key = entity_key[0u64..separator_index].clone()
+        let known_subscriptions = broker.topics.shift_remove(topic_key.clone()) ?? Vec.new<str>()
+        if !known_subscriptions.contains(entity_key) {
+            known_subscriptions.push(entity_key.clone())
         }
         // If messages arrived before the first subscription existed they were
         // parked under the topic name as a plain queue; migrate them now.
-        if known.len() == 1u64 {
-            if b.queues.contains(topic) {
-                let parked = b.queues.shift_remove(topic.clone()) ?? QueueState { msgs: Vec.new<StoredMsg>() }
-                let subq = b.queues.shift_remove(key.clone()) ?? QueueState { msgs: Vec.new<StoredMsg>() }
-                for m in move parked.msgs {
-                    subq.msgs.push(move m)
+        if known_subscriptions.len() == 1u64 {
+            if broker.queues.contains(topic_key) {
+                let parked_queue = broker.queues.shift_remove(topic_key.clone()) ?? QueueState { msgs: Vec.new<StoredMsg>() }
+                let subscription_queue = broker.queues.shift_remove(entity_key.clone()) ?? QueueState { msgs: Vec.new<StoredMsg>() }
+                for parked_message in move parked_queue.msgs {
+                    subscription_queue.msgs.push(move parked_message)
                 }
-                b.queues.insert(key.clone(), move subq)
+                broker.queues.insert(entity_key.clone(), move subscription_queue)
             }
         }
-        b.topics.insert(topic.clone(), move known)
+        broker.topics.insert(topic_key.clone(), move known_subscriptions)
     }
 }
 
-fn enqueue_into(mut b: Broker, key: str, payload: Vec<u8>, id: u64) {
-    if !b.queues.contains(key) {
-        b.queues.insert(key.clone(), QueueState { msgs: Vec.new<StoredMsg>() })
+fn enqueue_into(mut broker: Broker, entity_key: str, payload: Vec<u8>, id: u64) {
+    if !broker.queues.contains(entity_key) {
+        broker.queues.insert(entity_key.clone(), QueueState { msgs: Vec.new<StoredMsg>() })
     }
-    let q = b.queues.shift_remove(key.clone()) ?? QueueState { msgs: Vec.new<StoredMsg>() }
-    let sid = message_group_id(payload.clone())
-    let enqueued = b.now_ms
-    let expires = message_expiry_ms(payload.clone(), enqueued)
-    note_expiry(mut b, expires)
-    q.msgs.push(StoredMsg { id: id, payload: payload.clone(), delivery_count: 0u32, session_id: sid, enqueued_ms: enqueued, expires_at_ms: expires })
-    b.queues.insert(key.clone(), move q)
+    let queue_state = broker.queues.shift_remove(entity_key.clone()) ?? QueueState { msgs: Vec.new<StoredMsg>() }
+    let session_id = message_group_id(payload.clone())
+    let enqueued_ms = broker.now_ms
+    let expires_at_ms = message_expiry_ms(payload.clone(), enqueued_ms)
+    note_expiry(mut broker, expires_at_ms)
+    queue_state.msgs.push(StoredMsg {
+        id: id
+        payload: payload.clone()
+        delivery_count: 0u32
+        session_id: session_id
+        enqueued_ms: enqueued_ms
+        expires_at_ms: expires_at_ms
+    })
+    broker.queues.insert(entity_key.clone(), move queue_state)
 }
 
-fn enqueue_at(mut b: Broker, entity: str, payload: Vec<u8>, id: u64) {
-    let topic_subs = b.topics.shift_remove(entity.clone())
-    match topic_subs {
-        .Some(subs) => {
-            for sub in subs {
-                enqueue_into(mut b, sub, payload.clone(), id)
+fn enqueue_at(mut broker: Broker, entity_key: str, payload: Vec<u8>, id: u64) {
+    let topic_subscriptions = broker.topics.shift_remove(entity_key.clone())
+    match topic_subscriptions {
+        .Some(subscription_keys) => {
+            for subscription_key in subscription_keys {
+                enqueue_into(mut broker, subscription_key, payload.clone(), id)
             }
-            b.topics.insert(entity.clone(), subs)
+            broker.topics.insert(entity_key.clone(), subscription_keys)
         }
         .None => {
-            enqueue_into(mut b, entity, payload, id)
+            enqueue_into(mut broker, entity_key, payload, id)
         }
     }
 }
 
-fn enqueue(mut b: Broker, entity: str, payload: Vec<u8>) -> u64 {
-    let id = b.next_id
-    b.next_id = b.next_id + 1u64
-    enqueue_at(mut b, entity, payload, id)
+fn enqueue(mut broker: Broker, entity_key: str, payload: Vec<u8>) -> u64 {
+    let id = broker.next_id
+    broker.next_id = broker.next_id + 1u64
+    enqueue_at(mut broker, entity_key, payload, id)
     id
 }
 
-fn schedule_message(mut b: Broker, entity: str, payload: Vec<u8>, due_ms: i64) -> u64 {
-    let id = b.next_id
-    b.next_id = b.next_id + 1u64
-    if b.scheduled.len() == 0 || due_ms < b.next_scheduled { b.next_scheduled = due_ms }
-    b.scheduled.push(ScheduledMsg { id: id, due_ms: due_ms, entity: entity.clone(), payload: payload.clone() })
+fn schedule_message(mut broker: Broker, entity_key: str, payload: Vec<u8>, due_ms: i64) -> u64 {
+    let id = broker.next_id
+    broker.next_id = broker.next_id + 1u64
+    if broker.scheduled.len() == 0 || due_ms < broker.next_scheduled { broker.next_scheduled = due_ms }
+    broker.scheduled.push(ScheduledMsg {
+        id: id
+        due_ms: due_ms
+        entity: entity_key.clone()
+        payload: payload.clone()
+    })
     id
 }
 
-fn cancel_scheduled(mut b: Broker, id: u64) -> bool {
-    let old = std.mem.take(mut b.scheduled)
-    let keep = Vec.new<ScheduledMsg>()
+fn cancel_scheduled(mut broker: Broker, id: u64) -> bool {
+    let previous_scheduled = std.mem.take(mut broker.scheduled)
+    let remaining_scheduled = Vec.new<ScheduledMsg>()
     let found = false
-    for s in move old {
-        if s.id == id {
+    for scheduled_message in move previous_scheduled {
+        if scheduled_message.id == id {
             found = true
         } else {
-            keep.push(move s)
+            remaining_scheduled.push(move scheduled_message)
         }
     }
-    b.scheduled = move keep
+    broker.scheduled = move remaining_scheduled
     found
 }
 
-fn release_due(mut b: Broker, now_ms: i64) {
-    if b.scheduled.len() == 0 || b.next_scheduled > now_ms { return }
-    let old = std.mem.take(mut b.scheduled)
-    let keep = Vec.new<ScheduledMsg>()
-    for s in move old {
-        if s.due_ms <= now_ms {
-            enqueue_at(mut b, s.entity, s.payload, s.id)
+fn release_due(mut broker: Broker, now_ms: i64) {
+    if broker.scheduled.len() == 0 || broker.next_scheduled > now_ms { return }
+    let previous_scheduled = std.mem.take(mut broker.scheduled)
+    let remaining_scheduled = Vec.new<ScheduledMsg>()
+    for scheduled_message in move previous_scheduled {
+        if scheduled_message.due_ms <= now_ms {
+            enqueue_at(mut broker, scheduled_message.entity, scheduled_message.payload, scheduled_message.id)
         } else {
-            if keep.len() == 0 || s.due_ms < b.next_scheduled { b.next_scheduled = s.due_ms }
-            keep.push(move s)
+            if remaining_scheduled.len() == 0 || scheduled_message.due_ms < broker.next_scheduled {
+                broker.next_scheduled = scheduled_message.due_ms
+            }
+            remaining_scheduled.push(move scheduled_message)
         }
     }
-    b.scheduled = move keep
+    broker.scheduled = move remaining_scheduled
 }
 
-fn pop_message(mut b: Broker, entity: str) -> Option<StoredMsg> {
-    if !b.queues.contains(entity) {
+fn pop_message(mut broker: Broker, entity_key: str) -> Option<StoredMsg> {
+    if !broker.queues.contains(entity_key) {
         return Option.None
     }
-    let q = b.queues.shift_remove(entity.clone()) ?? QueueState { msgs: Vec.new<StoredMsg>() }
-    if q.msgs.is_empty() {
-        b.queues.insert(entity.clone(), move q)
+    let queue_state = broker.queues.shift_remove(entity_key.clone()) ?? QueueState { msgs: Vec.new<StoredMsg>() }
+    if queue_state.msgs.is_empty() {
+        broker.queues.insert(entity_key.clone(), move queue_state)
         return Option.None
     }
-    let msg = q.msgs.remove(0u64) ?? { return Option.None }
-    b.queues.insert(entity.clone(), move q)
-    Option.Some(msg)
+    let message = queue_state.msgs.remove(0u64) ?? { return Option.None }
+    broker.queues.insert(entity_key.clone(), move queue_state)
+    Option.Some(message)
 }
 
-fn pop_matching(mut b: Broker, entity: str, session_filter: str, is_session: bool) -> Option<StoredMsg> {
-    if !b.queues.contains(entity) {
+fn pop_matching(mut broker: Broker, entity_key: str, session_filter: str, is_session: bool) -> Option<StoredMsg> {
+    if !broker.queues.contains(entity_key) {
         return Option.None
     }
-    let q = b.queues.shift_remove(entity.clone()) ?? QueueState { msgs: Vec.new<StoredMsg>() }
-    let idx: Option<u64> = Option.None
-    let i: u64 = 0u64
-    while i < q.msgs.len() {
-        let sid = q.msgs[i].session_id.clone()
-        let hit = if !is_session {
-            sid == ""
+    let queue_state = broker.queues.shift_remove(entity_key.clone()) ?? QueueState { msgs: Vec.new<StoredMsg>() }
+    let matched_index: Option<u64> = Option.None
+    let message_index: u64 = 0u64
+    while message_index < queue_state.msgs.len() {
+        let message_session_id = queue_state.msgs[message_index].session_id.clone()
+        let matches = if !is_session {
+            message_session_id == ""
         } else if session_filter == "" {
-            sid != ""
+            message_session_id != ""
         } else {
-            sid == session_filter
+            message_session_id == session_filter
         }
-        if hit {
-            idx = Option.Some(i)
+        if matches {
+            matched_index = Option.Some(message_index)
             break
         }
-        i = i + 1u64
+        message_index = message_index + 1u64
     }
-    match idx {
+    match matched_index {
         Option.None => {
-            b.queues.insert(entity.clone(), move q)
+            broker.queues.insert(entity_key.clone(), move queue_state)
             Option.None
         }
-        Option.Some(j) => {
-            let msg = q.msgs.remove(j) ?? { return Option.None }
-            b.queues.insert(entity.clone(), move q)
-            Option.Some(msg)
+        Option.Some(found_index) => {
+            let message = queue_state.msgs.remove(found_index) ?? { return Option.None }
+            broker.queues.insert(entity_key.clone(), move queue_state)
+            Option.Some(message)
         }
     }
 }
 
-fn requeue(mut b: Broker, entity: str, msg: StoredMsg, front: bool) {
-    note_expiry(mut b, msg.expires_at_ms)
-    let q = b.queues.shift_remove(entity.clone()) ?? QueueState { msgs: Vec.new<StoredMsg>() }
-    let next = StoredMsg {
-        id: msg.id
-        payload: msg.payload.clone()
-        delivery_count: msg.delivery_count + 1u32
-        session_id: msg.session_id.clone()
-        enqueued_ms: msg.enqueued_ms
-        expires_at_ms: msg.expires_at_ms
-    }
-    if front {
-        q.msgs.insert(0u64, move next) ?? ()
-    } else {
-        q.msgs.push(move next)
-    }
-    b.queues.insert(entity.clone(), move q)
-}
-
-fn dead_letter(mut b: Broker, entity: str, msg: StoredMsg, reason: str, desc: str) {
-    let dead_key = "${entity}/$$DeadLetterQueue"
-    if !b.queues.contains(dead_key) {
-        b.queues.insert(dead_key.clone(), QueueState { msgs: Vec.new<StoredMsg>() })
-    }
-    let q = b.queues.shift_remove(dead_key.clone()) ?? QueueState { msgs: Vec.new<StoredMsg>() }
-    let dl = annotate_dead_letter(msg.payload.clone(), reason, desc)
-    q.msgs.push(StoredMsg { id: msg.id, payload: move dl, delivery_count: msg.delivery_count, session_id: msg.session_id.clone(), enqueued_ms: msg.enqueued_ms, expires_at_ms: 0i64 })
-    b.queues.insert(dead_key.clone(), move q)
-}
-
-fn note_expiry(mut b: Broker, deadline: i64) {
-    if deadline > 0 && (b.next_expiry == 0 || deadline < b.next_expiry) {
-        b.next_expiry = deadline
-    }
-}
-
-fn purge_expired(mut b: Broker, now_ms: i64) {
-    if b.next_expiry == 0 || b.next_expiry > now_ms { return }
-    b.next_expiry = 0
-    let keys = b.queues.keys()
-    let ki = 0u64
-    while ki < keys.len() {
-        let key = keys[ki].clone()
-        let q = b.queues.shift_remove(key.clone()) ?? QueueState { msgs: Vec.new<StoredMsg>() }
-        let keep = Vec.new<StoredMsg>()
-        for m in move q.msgs {
-            if m.expires_at_ms == 0i64 || m.expires_at_ms > now_ms {
-                note_expiry(mut b, m.expires_at_ms)
-                keep.push(move m)
-            }
-        }
-        b.queues.insert(key.clone(), QueueState { msgs: move keep })
-        ki += 1u64
-    }
-}
-
-fn session_key(entity: str, sid: str) -> str {
-    "${entity}\n${sid}"
-}
-
-fn session_lock_active(b: Broker, entity: str, sid: str, now_ms: i64) -> bool {
-    match b.sessions.lookup(session_key(entity, sid)) {
-        Option.Some(l) => l.expires_at_ms > now_ms
-        Option.None => false
-    }
-}
-
-fn session_owned_by(b: Broker, entity: str, sid: str, conn_id: u64, channel: u16, handle: u32) -> bool {
-    match b.sessions.lookup(session_key(entity, sid)) {
-        Option.Some(l) => l.expires_at_ms > b.now_ms
-            && l.owner_conn == conn_id
-            && l.owner_channel == channel
-            && l.owner_handle == handle
-        Option.None => false
-    }
-}
-
-fn session_expiry_ms(b: Broker, entity: str, sid: str) -> i64 {
-    match b.sessions.lookup(session_key(entity, sid)) {
-        Option.Some(l) => l.expires_at_ms
-        Option.None => 0i64
-    }
-}
-
-fn acquire_session(mut b: Broker, entity: str, sid: str, conn_id: u64, channel: u16, handle: u32) -> bool {
-    let key = session_key(entity.clone(), sid.clone())
-    match b.sessions.lookup(key.clone()) {
-        Option.Some(l) => {
-            let same = l.owner_conn == conn_id && l.owner_channel == channel && l.owner_handle == handle
-            if l.expires_at_ms > b.now_ms && !same {
-                return false
-            }
-        }
-        Option.None => {}
-    }
-    let expires = b.now_ms + b.session_lock_ms
-    b.sessions.insert(key, SessionLock {
-        entity: entity.clone()
-        session_id: sid.clone()
-        owner_conn: conn_id
-        owner_channel: channel
-        owner_handle: handle
-        expires_at_ms: expires
-    })
-    true
-}
-
-fn release_session(mut b: Broker, entity: str, sid: str, conn_id: u64, channel: u16, handle: u32) {
-    let key = session_key(entity, sid)
-    match b.sessions.lookup(key.clone()) {
-        Option.Some(l) => {
-            if l.owner_conn == conn_id && l.owner_channel == channel && l.owner_handle == handle {
-                let _ = b.sessions.shift_remove(key)
-            }
-        }
-        Option.None => {}
-    }
-}
-
-fn renew_session(mut b: Broker, entity: str, sid: str, owner: u64) -> i64 {
-    let key = session_key(entity.clone(), sid.clone())
-    match b.sessions.lookup(key.clone()) {
-        Option.Some(l) => {
-            if l.owner_conn != owner { return 0i64 }
-            if l.expires_at_ms <= b.now_ms {
-                let _ = b.sessions.shift_remove(key)
-                return 0i64
-            }
-            let expires = b.now_ms + b.session_lock_ms
-            b.sessions.insert(key, SessionLock {
-                entity: entity.clone()
-                session_id: sid.clone()
-                owner_conn: l.owner_conn
-                owner_channel: l.owner_channel
-                owner_handle: l.owner_handle
-                expires_at_ms: expires
-            })
-            expires
-        }
-        Option.None => 0i64
-    }
-}
-
-fn expire_sessions(mut b: Broker, now_ms: i64) {
-    let keys = b.sessions.keys()
-    let i = 0u64
-    while i < keys.len() {
-        let key = keys[i].clone()
-        match b.sessions.lookup(key.clone()) {
-            Option.Some(l) => {
-                if l.expires_at_ms <= now_ms {
-                    let _ = b.sessions.shift_remove(key)
-                }
-            }
-            Option.None => {}
-        }
-        i += 1u64
-    }
-}
-
-fn release_conn_sessions(mut b: Broker, conn_id: u64) {
-    let keys = b.sessions.keys()
-    let i = 0u64
-    while i < keys.len() {
-        let key = keys[i].clone()
-        match b.sessions.lookup(key.clone()) {
-            Option.Some(l) => {
-                if l.owner_conn == conn_id {
-                    let _ = b.sessions.shift_remove(key)
-                }
-            }
-            Option.None => {}
-        }
-        i += 1u64
-    }
-}
-
-fn choose_available_session(b: Broker, entity: str) -> Option<str> {
-    let q = match b.queues.lookup(entity) {
-        Option.Some(q) => q
-        Option.None => return Option.None
-    }
-    let i = 0u64
-    while i < q.msgs.len() {
-        let sid = q.msgs[i].session_id.clone()
-        let exp = q.msgs[i].expires_at_ms
-        if sid != "" && (exp == 0i64 || exp > b.now_ms) && !session_lock_active(b, entity, sid.clone(), b.now_ms) {
-            return Option.Some(sid)
-        }
-        i += 1u64
-    }
-    Option.None
-}
-
-fn queue_len(b: Broker, entity: str) -> u64 {
-    match b.queues.lookup(entity) {
-        .Some(q) => q.msgs.len()
+fn queue_len(broker: Broker, entity_key: str) -> u64 {
+    match broker.queues.lookup(entity_key) {
+        .Some(queue_state) => queue_state.msgs.len()
         .None => 0u64
     }
 }
 
-test "queue delivery and settle" {
-    let b = new_broker()
-    entity_attach(mut b, "orders")
-    enqueue(mut b, "orders", std.bytes.of_str("one"))
-    let got = pop_message(mut b, "orders")
-    assert got.is_some()
-    assert queue_len(b, "orders") == 0u64
-}
-
-test "topic fanout to subscriptions" {
-    let b = new_broker()
-    entity_attach(mut b, "events/Subscriptions/a")
-    entity_attach(mut b, "events/Subscriptions/b")
-    enqueue(mut b, "events", std.bytes.of_str("hello"))
-    assert queue_len(b, "events/Subscriptions/a") == 1u64
-    assert queue_len(b, "events/Subscriptions/b") == 1u64
-}
-
-fn peek_from(b: Broker, entity: str, from_seq: u64, max_count: u64) -> Vec<StoredMsg> {
-    let out = Vec.new<StoredMsg>()
-    match b.queues.lookup(entity) {
-        Option.Some(q) => {
-            for m in q.msgs {
-                if m.id >= from_seq && out.len() < max_count {
-                    out.push(StoredMsg {
-                        id: m.id
-                        payload: m.payload.clone()
-                        delivery_count: m.delivery_count
-                        session_id: m.session_id.clone()
-                        enqueued_ms: m.enqueued_ms
-                        expires_at_ms: m.expires_at_ms
+fn peek_from(broker: Broker, entity_key: str, from_seq: u64, max_count: u64) -> Vec<StoredMsg> {
+    let messages = Vec.new<StoredMsg>()
+    match broker.queues.lookup(entity_key) {
+        Option.Some(queue_state) => {
+            for message in queue_state.msgs {
+                if message.id >= from_seq && messages.len() < max_count {
+                    messages.push(StoredMsg {
+                        id: message.id
+                        payload: message.payload.clone()
+                        delivery_count: message.delivery_count
+                        session_id: message.session_id.clone()
+                        enqueued_ms: message.enqueued_ms
+                        expires_at_ms: message.expires_at_ms
                     })
                 }
             }
         }
         Option.None => {}
     }
-    out
+    messages
 }
 
-test "stale session owners cannot extend a new lease" {
-    let b = new_broker_with(100, 100)
-    touch(mut b, 1)
-    assert acquire_session(mut b, "orders", "s", 1, 0, 0)
-    touch(mut b, 110)
-    assert acquire_session(mut b, "orders", "s", 2, 0, 0)
-    touch(mut b, 120)
-    assert renew_session(mut b, "orders", "s", 1) == 0
-    assert session_expiry_ms(b, "orders", "s") == 210
-    assert renew_session(mut b, "orders", "s", 2) == 220
+test "queue delivery and settle" {
+    let broker = new_broker()
+    entity_attach(mut broker, "orders")
+    enqueue(mut broker, "orders", std.bytes.of_str("one"))
+    let received = pop_message(mut broker, "orders")
+    assert received.is_some()
+    assert queue_len(broker, "orders") == 0u64
+}
+
+test "topic fanout to subscriptions" {
+    let broker = new_broker()
+    entity_attach(mut broker, "events/Subscriptions/a")
+    entity_attach(mut broker, "events/Subscriptions/b")
+    enqueue(mut broker, "events", std.bytes.of_str("hello"))
+    assert queue_len(broker, "events/Subscriptions/a") == 1u64
+    assert queue_len(broker, "events/Subscriptions/b") == 1u64
 }

@@ -1,4 +1,5 @@
 Package {
     name: "files"
     entry: "files.main"
+    deps: [Dep { name: "httpwire" }]
 }

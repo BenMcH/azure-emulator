@@ -1,0 +1,239 @@
+namespace keyvault
+
+pub struct Request {
+    method: str,
+    target: str,
+    headers: Map<str, str>,
+    body: str,
+}
+
+enum ParseState {
+    NeedMore
+    Bad { detail: str }
+    Ready { request: Request }
+}
+
+enum HttpProgress {
+    NeedMore
+    Queued
+    Invalid
+}
+
+/// Plain HTTP/1.1 connection buffers. TLS framing and socket readiness are
+/// handled by the TLS layer; this state only deals with decrypted bytes.
+struct HttpSession {
+    priv inbox: std.bytes.Bytes,
+    priv outbox: std.bytes.Bytes,
+    priv responded: bool,
+}
+
+const MAX_BUFFERED_REQUEST_BYTES: u64 = 16_777_216u64
+
+fn HttpSession.new() -> HttpSession {
+    HttpSession {
+        inbox: std.bytes.Bytes.with_capacity(8192u64),
+        outbox: std.bytes.Bytes.with_capacity(4096u64),
+        responded: false,
+    }
+}
+
+fn HttpSession.receive(mut session: HttpSession, chunk: [u8]) -> bool {
+    session.inbox.push_bytes(chunk)
+    session.inbox.len() <= MAX_BUFFERED_REQUEST_BYTES
+}
+
+/// Parses one request from the inbox and queues its response. TLS never enters
+/// this layer; the caller supplies decrypted bytes and frames the outbox.
+fn HttpSession.process(mut session: HttpSession, mut store: Store, now: i64) -> HttpProgress {
+    if session.responded {
+        return .Queued
+    }
+    match parse_request(session.inbox.view_of()) {
+        .Ready { request } => {
+            let response: Response = dispatch(mut store, request, now)
+            enqueue_response(mut session, response)
+            session.responded = true
+            .Queued
+        },
+        .Bad { detail: detail } => {
+            let _ = detail
+            .Invalid
+        },
+        .NeedMore => .NeedMore,
+    }
+}
+
+fn find_header_end(data: [u8]) -> Option<u64> {
+    if data.len() < 4u64 { return .None }
+    let index: u64 = 0u64
+    while index + 3u64 < data.len() {
+        if data[index] == 13u8 && data[index + 1u64] == 10u8 && data[index + 2u64] == 13u8 && data[index + 3u64] == 10u8 {
+            return .Some(index + 4u64)
+        }
+        index += 1u64
+    }
+    .None
+}
+
+fn parse_request(data: [u8]) -> ParseState {
+    let header_end: Option<u64> = find_header_end(data)
+    let .Some(head_end) = header_end else { return .NeedMore }
+    let head: str = std.text.from_utf8_lossy(data[0..head_end])
+    let lines: Vec<str> = head.lines()
+    if lines.len() == 0u64 { return .Bad { detail: "The HTTP request line is missing." } }
+    let first_line: str = lines.get_cloned(0) ?? ""
+    let parts: Vec<str> = first_line.trim().split(" ")
+    if parts.len() < 2u64 { return .Bad { detail: "The HTTP request line is malformed." } }
+    let method: str = parts.get_cloned(0) ?? ""
+    let target: str = parts.get_cloned(1) ?? ""
+    let headers: Map<str, str> = Map.new()
+    let line_index: u64 = 1u64
+    while line_index < lines.len() {
+        let line: str = lines.get_cloned(line_index) ?? ""
+        let colon: u64 = try { line.find(":")? } catch { _ => line.len() }
+        if colon < line.len() {
+            let name: str = std.text.lower(line[0..colon].trim().clone())
+            let value: str = line[colon + 1u64..line.len()].trim().clone()
+            headers.insert(name, value)
+        }
+        line_index += 1u64
+    }
+    let content_length: u64 = 0u64
+    if headers.get_cloned_str("content-length") is .Some(raw_length) {
+        content_length = try { std.text.parse_u64(raw_length.trim())? } catch { _ => 0u64 }
+    }
+    if content_length > 8_388_608u64 {
+        return .Bad { detail: "The request body is too large." }
+    }
+    let total: u64 = head_end + content_length
+    if data.len() < total { return .NeedMore }
+    let body: str = std.text.from_utf8_lossy(data[head_end..total])
+    .Ready { request: Request {
+        method,
+        target,
+        headers,
+        body,
+    } }
+}
+
+fn reason_phrase(status: u16) -> str {
+    match status {
+        200u16 => "OK",
+        204u16 => "No Content",
+        400u16 => "Bad Request",
+        401u16 => "Unauthorized",
+        403u16 => "Forbidden",
+        404u16 => "Not Found",
+        405u16 => "Method Not Allowed",
+        409u16 => "Conflict",
+        500u16 => "Internal Server Error",
+        _ => "OK",
+    }
+}
+
+fn enqueue_response(mut session: HttpSession, response: Response) {
+    let reason: str = reason_phrase(response.status)
+    let content_type_line: str = if response.content_type.len() > 0u64 {
+        "Content-Type: ${response.content_type}\r\n"
+    } else {
+        ""
+    }
+    let head: str = "HTTP/1.1 ${response.status} ${reason}\r\n${content_type_line}Content-Length: ${response.body.len}\r\nConnection: close\r\n${response.extra_headers}\r\n"
+    session.outbox.push_str(head)
+    session.outbox.push_str(response.body)
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    if byte >= 48u8 && byte <= 57u8 { return .Some(byte - 48u8) }
+    if byte >= 97u8 && byte <= 102u8 { return .Some(byte - 87u8) }
+    if byte >= 65u8 && byte <= 70u8 { return .Some(byte - 55u8) }
+    .None
+}
+
+fn percent_decode(encoded: str) -> str {
+    let decoded: std.bytes.Bytes = std.bytes.Bytes.new()
+    let bytes: [u8] = encoded
+    let index: u64 = 0u64
+    while index < bytes.len() {
+        let byte: u8 = bytes[index]
+        if byte == 37u8 && index + 2u64 < bytes.len() {
+            if hex_nibble(bytes[index + 1u64]) is .Some(high) && hex_nibble(bytes[index + 2u64]) is .Some(low) {
+                decoded.push_byte(high * 16u8 + low)
+                index += 3u64
+            } else {
+                decoded.push_byte(byte)
+                index += 1u64
+            }
+        } else {
+            decoded.push_byte(byte)
+            index += 1u64
+        }
+    }
+    std.text.from_utf8_lossy(decoded.view_of())
+}
+
+fn dispatch(mut store: Store, request: Request, now: i64) -> Response {
+    let host: str = if request.headers.get_cloned_str("host") is .Some(value) { value } else { "127.0.0.1:8443".clone() }
+    let authed: bool = false
+    if request.headers.get_cloned_str("authorization") is .Some(authorization) {
+        if authorization.starts_with("Bearer ") && authorization.len() > 7u64 { authed = true }
+    }
+    if !authed { return challenge_response(host) }
+    let query_pos: u64 = try { request.target.find("?")? } catch { _ => request.target.len() }
+    let raw_path: str = request.target[0..query_pos].clone()
+    let segments: Vec<str> = Vec.new()
+    for raw_segment in raw_path.split("/") {
+        if raw_segment.len() > 0u64 { segments.push(percent_decode(raw_segment)) }
+    }
+    if segments.len() == 0u64 && request.method == "GET" {
+        return response_json(200u16, "{\"status\":\"ok\",\"service\":\"keyvault\"}")
+    }
+    let first_segment: str = segments.get_cloned(0) ?? ""
+    if segments.len() >= 1u64 && first_segment == "secrets" {
+        if segments.len() == 1u64 {
+            if request.method == "GET" { return handle_list_secrets(store, host) }
+            return error_response(405u16, "MethodNotAllowed", "Method not allowed.")
+        }
+        if segments.len() == 2u64 {
+            let name: str = segments.get_cloned(1) ?? ""
+            if request.method == "POST" && name == "restore" {
+                return handle_restore_secret(mut store, host, request.body)
+            }
+            if request.method == "PUT" { return handle_set_secret(mut store, host, name, request.body, now) }
+            if request.method == "GET" { return handle_get_secret(store, host, name, "", now) }
+            if request.method == "PATCH" { return handle_update_secret(mut store, host, name, "", request.body, now) }
+            if request.method == "DELETE" { return handle_delete_secret(mut store, host, name, now) }
+            return error_response(405u16, "MethodNotAllowed", "Method not allowed.")
+        }
+        if segments.len() == 3u64 {
+            let name: str = segments.get_cloned(1) ?? ""
+            let version: str = segments.get_cloned(2) ?? ""
+            if request.method == "GET" && version == "versions" {
+                return handle_list_versions(store, host, name)
+            }
+            if request.method == "POST" && version == "backup" {
+                return handle_backup_secret(mut store, name)
+            }
+            if request.method == "GET" { return handle_get_secret(store, host, name, version, now) }
+            if request.method == "PATCH" { return handle_update_secret(mut store, host, name, version, request.body, now) }
+            return error_response(405u16, "MethodNotAllowed", "Method not allowed.")
+        }
+    }
+    if segments.len() >= 1u64 && first_segment == "deletedsecrets" {
+        if segments.len() == 1u64 && request.method == "GET" {
+            return handle_list_deleted(store, host)
+        }
+        if segments.len() == 2u64 {
+            let name: str = segments.get_cloned(1) ?? ""
+            if request.method == "GET" { return handle_get_deleted_secret(store, host, name) }
+            if request.method == "DELETE" { return handle_purge_deleted(mut store, name) }
+            return error_response(405u16, "MethodNotAllowed", "Method not allowed.")
+        }
+        if segments.len() == 3u64 && request.method == "POST" {
+            let name: str = segments.get_cloned(1) ?? ""
+            let action: str = segments.get_cloned(2) ?? ""
+            if action == "recover" { return handle_recover_deleted(mut store, host, name) }
+        }
+    }
+    error_response(404u16, "NotFound", "The requested resource was not found.")
+}

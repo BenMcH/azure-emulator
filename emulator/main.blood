@@ -1,86 +1,52 @@
 namespace emulator
 
-pub fn bind(mut poll: std.sys.Poller, host: u32, port: u64, token: u64) -> i32 needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
-    if port == 0 || port > 65535 { fail std.sys.io(.Invalid, "port") }
-    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(host), port.to_u16())
-    let socket = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true })?
-    let ok = try { std.sys.Net.set_nonblocking(socket, true)?
-        true } catch { _ => false, }
-    let fd = std.os.into_raw(move socket)
-    if !ok || !queues.watch_token(mut poll, fd, token, std.sys.Interest.of(.Readable)) {
-        queues.close_fd(fd)
-        fail std.sys.io(.Invalid, "listener")
-    }
-    fd
-}
-
-pub fn serve(mut poll: std.sys.Poller) needs { keyvault.OpenSsl, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
-    let cfg = load_config()?
-    let qfd = listen(cfg, mut poll, "queues", "QUEUES", 10001, 0)?
-    let afd = listen(cfg, mut poll, "appconfig", "APPCONFIG", 18082, 1)?
-    let ffd = listen(cfg, mut poll, "files", "FILES", 10003, 2)?
-    let tfd = listen(cfg, mut poll, "tables", "TABLES", 10002, 3)?
-    let bfd = listen(cfg, mut poll, "blob", "BLOB", 10000, 4)?
-    let sbfd = listen(cfg, mut poll, "servicebus", "SERVICEBUS", 5672, 5)?
-    let kfd = listen(cfg, mut poll, "keyvault", "KEYVAULT", 8443, 6)?
-    let cfd = listen(cfg, mut poll, "cosmos", "COSMOS", 8081, 7)?
-    let db = cosmos.Server.new()
-    let kv = if kfd >= 0 {
-        keyvault.Server.new(setting(cfg, "KEYVAULT_CERT", "keyvault/.runtime/cert.pem"), setting(cfg, "KEYVAULT_KEY", "keyvault/.runtime/key.pem"))
+fn serve(mut poll: std.sys.Poller) needs { keyvault.OpenSsl, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let config = load_config()?
+    let listeners = open_listeners(config, mut poll)?
+    let vault = if listeners.keyvault >= 0 {
+        let certificate = setting(config, "KEYVAULT_CERT", "keyvault/.runtime/cert.pem")
+        let private_key = setting(config, "KEYVAULT_KEY", "keyvault/.runtime/key.pem")
+        let server = keyvault.Server.new(certificate, private_key)
+        if !keyvault.ready(server) { fail std.sys.io(.Invalid, "Key Vault TLS certificate, key or OpenSSL") }
+        server
     } else {
         keyvault.Server.disabled()
     }
-    if kfd >= 0 && kv.ctx == 0 { fail std.sys.io(.Invalid, "Key Vault TLS certificate, key or OpenSSL") }
-    let lock_ms = duration(cfg, "SERVICEBUS_LOCK_MS", 30000)?
-    let sb = servicebus.Server.new_with(lock_ms, duration(cfg, "SERVICEBUS_SESSION_LOCK_MS", lock_ms)?)
-    let b = blob.Server.new()
-    let t = tables.Server.new()
-    let f = files.Server.new()
-    let q = queues.Server.new()
-    let a = appconfig.Server.new()
-    let ready = Vec.with_capacity(std.sys.POLL_BATCH)
+    let message_lock_ms = duration(config, "SERVICEBUS_LOCK_MS", 30000)?
+    let session_lock_ms = duration(config, "SERVICEBUS_SESSION_LOCK_MS", message_lock_ms)?
+    let broker = servicebus.Server.new_with(message_lock_ms, session_lock_ms)
+    let http = httpwire.Server.new()
+    let routes = HttpRoutes.new()
+    let events = Vec.with_capacity(std.sys.POLL_BATCH)
     loop {
-        let _ = std.sys.Poll.wait(mut poll, mut ready, servicebus.poll_timeout(sb))?
-        for i in 0..ready.len() {
-            let ev = ready[i]
-            if ev.token.raw == queues.LISTENER {
-                queues.accept_all(mut q, mut poll, qfd)
-            } else if ev.token.raw == queues.LISTENER + 1 {
-                appconfig.accept_all(mut a, mut poll, afd)
-            } else if ev.token.raw == queues.LISTENER + 2 {
-                files.accept_all(mut f, mut poll, ffd)
-            } else if ev.token.raw == queues.LISTENER + 3 {
-                tables.accept_all(mut t, mut poll, tfd)
-            } else if ev.token.raw == queues.LISTENER + 4 {
-                blob.accept_all(mut b, mut poll, bfd)
-            } else if ev.token.raw == queues.LISTENER + 5 {
-                servicebus.accept_all(mut sb, mut poll, sbfd)
-            } else if ev.token.raw == queues.LISTENER + 6 {
-                keyvault.accept_all(mut kv, mut poll, kfd)
-            } else if ev.token.raw == queues.LISTENER + 7 {
-                cosmos.accept_all(mut db, mut poll, cfd)
-            } else {
-                let fd = (ev.token.raw - 1).to_i32()
-                if q.conns.contains(fd) {
-                    queues.on_client(mut q, mut poll, fd, ev.writable, ev.hangup || ev.error)
-                } else if f.conns.contains(fd) {
-                    files.on_client(mut f, mut poll, fd, ev.writable, ev.hangup || ev.error)
-                } else if t.conns.contains(fd) {
-                    tables.on_client(mut t, mut poll, fd, ev.writable, ev.hangup || ev.error)
-                } else if b.conns.contains(fd) {
-                    blob.on_client(mut b, mut poll, fd, ev.writable, ev.hangup || ev.error)
-                } else if a.conns.contains(fd) {
-                    appconfig.on_client(mut a, mut poll, fd, ev.writable, ev.hangup || ev.error)
-                } else if kv.conns.contains(fd) {
-                    keyvault.on_client(mut kv, mut poll, fd, ev.writable, ev.hangup || ev.error)
-                } else if db.conns.contains(fd) {
-                    cosmos.on_client(mut db, mut poll, fd, ev.writable, ev.hangup || ev.error)
+        let _ = std.sys.Poll.wait(mut poll, mut events, servicebus.poll_timeout(broker))?
+        for event in events {
+            let token = event.token.raw
+            if token >= LISTENER_BASE {
+                let listener = (token - LISTENER_BASE).to_i32()
+                if listener == listeners.servicebus {
+                    servicebus.accept_all(mut broker, mut poll, listener)
+                } else if listener == listeners.keyvault {
+                    keyvault.accept_all(mut vault, mut poll, listener)
                 } else {
-                    servicebus.on_client(mut sb, ev.token.raw)
+                    httpwire.accept_all(mut http, mut poll, listener)
                 }
+                continue
+            }
+            let handled = httpwire.handle_client(mut http, mut poll, event, mut routes,
+                { |mut handlers: HttpRoutes, mut connection: httpwire.Connection| {
+                    route_http(mut handlers, listeners, mut connection)
+                } })
+            if handled { continue }
+            let client_fd = (token - 1).to_i32()
+            let disconnected = event.hangup || event.error
+            if keyvault.owns(vault, client_fd) {
+                keyvault.on_client(mut vault, mut poll, client_fd, event.writable, disconnected)
+            } else {
+                servicebus.on_client(mut broker, token)
             }
         }
-        servicebus.pump(mut sb, mut poll)
+        servicebus.pump(mut broker, mut poll)
     }
 }
 
@@ -91,8 +57,8 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Poll
         provide { keyvault.OpenSsl } { serve(mut poll)? }
         0
     } catch {
-        err => {
-            std.sys.Stdio.eprintln("azure-emulator: $err")
+        error => {
+            std.sys.Stdio.eprintln("azure-emulator: $error")
             1
         },
     }

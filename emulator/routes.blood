@@ -1,0 +1,37 @@
+namespace emulator
+
+struct HttpRoutes {
+    queues: queues.Server,
+    appconfig: appconfig.Server,
+    files: files.Server,
+    tables: tables.Server,
+    blob: blob.Server,
+    cosmos: cosmos.Server,
+}
+
+fn HttpRoutes.new() -> HttpRoutes {
+    HttpRoutes {
+        queues: queues.Server.new(),
+        appconfig: appconfig.Server.new(),
+        files: files.Server.new(),
+        tables: tables.Server.new(),
+        blob: blob.Server.new(),
+        cosmos: cosmos.Server.new(),
+    }
+}
+
+fn route_http(mut routes: HttpRoutes, listeners: Listeners, mut connection: httpwire.Connection) needs { std.sys.Clock } {
+    if connection.listener == listeners.queues {
+        queues.process_inbox(mut routes.queues, mut connection)
+    } else if connection.listener == listeners.appconfig {
+        appconfig.process_inbox(mut routes.appconfig, mut connection)
+    } else if connection.listener == listeners.files {
+        files.process_inbox(mut routes.files, mut connection)
+    } else if connection.listener == listeners.tables {
+        tables.process_inbox(mut routes.tables, mut connection)
+    } else if connection.listener == listeners.blob {
+        blob.process_inbox(mut routes.blob, mut connection)
+    } else if connection.listener == listeners.cosmos {
+        cosmos.process_inbox(mut routes.cosmos, mut connection)
+    }
+}

@@ -165,6 +165,21 @@ with CosmosClient("http://127.0.0.1:8081", credential="bG9jYWw=") as client:
 
 ## Development
 
+### How requests reach a service
+
+The [event loop](emulator/main.blood) polls all enabled listeners in one process.
+[Listener setup](emulator/listeners.blood) registers each socket by descriptor.
+For plain HTTP, [httpwire](httpwire/httpwire.blood) tracks the accepting listener
+on each connection. It passes incoming bytes to the [service router](emulator/routes.blood)
+and handles partial writes, rearming and cleanup. This also lets Blob Storage
+send `100 Continue` before the final response.
+
+Key Vault handles its own TLS handshake and Service Bus handles AMQP frames.
+Both share the poller. The [cross-port tests](tests/test_monolith.py) exercise
+interleaved requests, descriptor reuse and stalled clients.
+
+### Running tests
+
 Install Blood, GNU Make and uv. Run `make setup` to install the Python SDKs
 and pytest in a local Python 3.12 environment.
 
