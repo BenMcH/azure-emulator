@@ -257,7 +257,7 @@ pub fn run(listener: i32, mut poll: std.sys.Poller, mut server: Server) -> std.s
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+pub fn run_main() -> u8 needs { OpenSsl, std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let args: Vec<str> = std.os.args()
     let host: str = "127.0.0.1".clone()
     let port: u16 = 8443u16

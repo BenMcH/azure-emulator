@@ -1,6 +1,6 @@
 namespace servicebus
 
-pub fn main() needs { std.sys.Host } {
+pub fn run_main() needs { std.sys.Host } {
     let args = std.os.args()
     let env_port = match std.sys.Env.var("SERVICEBUS_PORT") {
         .Some(s) => std.num.parse_u64(s.trim()) ?? 5672u64

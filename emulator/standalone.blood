@@ -1,0 +1,50 @@
+// Standalone service entry points. Blood 0.0.26 only allows binary `main`s with `needs` in
+// root packages, so these wrap the service implementations in `run_main`.
+
+namespace appconfig
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Net, std.sys.Clock } {
+    appconfig.run_main()
+}
+
+namespace blob
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Net, std.sys.Clock } {
+    blob.run_main()
+}
+
+namespace cosmos
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Net, std.sys.Clock } {
+    cosmos.run_main()
+}
+
+namespace files
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Net, std.sys.Clock } {
+    files.run_main()
+}
+
+namespace tables
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Net, std.sys.Clock } {
+    tables.run_main()
+}
+
+namespace queues
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Net, std.sys.Clock } {
+    queues.run_main()
+}
+
+namespace servicebus
+
+pub fn main() needs { std.sys.Host } {
+    servicebus.run_main()
+}
+
+namespace keyvault
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    provide { keyvault.OpenSsl } { keyvault.run_main() }
+}
