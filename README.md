@@ -10,12 +10,12 @@ the container to clear all data. No Azure subscription is required.
 
 ## Quick start
 
-Start all endpoints on loopback with the public Linux x86-64 image. An offline archive is also available from [release 0.2](https://github.com/BenMcH/azure-emulator/releases/tag/0.2).
+Start all endpoints on loopback with the public Linux x86-64 image. An offline archive is also available from [release 0.3](https://github.com/BenMcH/azure-emulator/releases/tag/0.3).
 
 ```sh
-docker pull ghcr.io/benmch/azure-emulator:0.2
+docker pull ghcr.io/benmch/azure-emulator:0.3
 docker run --rm -p 127.0.0.1:5672:5672 -p 127.0.0.1:8081:8081 -p 127.0.0.1:8443:8443 \
-  -p 127.0.0.1:10000-10003:10000-10003 -p 127.0.0.1:18082:18082 ghcr.io/benmch/azure-emulator:0.2
+  -p 127.0.0.1:10000-10003:10000-10003 -p 127.0.0.1:18082:18082 ghcr.io/benmch/azure-emulator:0.3
 ```
 
 Try the [Cosmos Python example](#cosmos-db-for-nosql) below or open a service
@@ -102,7 +102,7 @@ one language or all three. The runner starts a disposable container on temporary
 ports and cleans up afterwards.
 
 ```sh
-IMAGE=ghcr.io/benmch/azure-emulator:0.2 examples/scripts/run-against-emulator.sh all
+IMAGE=ghcr.io/benmch/azure-emulator:0.3 examples/scripts/run-against-emulator.sh all
 ```
 
 See the [compatibility matrix](examples/README.md#compatibility-matrix) for
