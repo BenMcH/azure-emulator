@@ -1,4 +1,4 @@
-// Standalone service entry points. Blood 0.0.27 only allows binary `main`s with `needs` in
+// Standalone service entry points. Blood 0.0.28 only allows binary `main`s with `needs` in
 // root packages, so these wrap the service implementations in `run_main`.
 
 namespace appconfig

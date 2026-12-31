@@ -20,12 +20,12 @@ jobs:
         with:
           persist-credentials: false
       - uses: astral-sh/setup-uv@v6
-      - name: Install Blood 0.0.27
+      - name: Install Blood 0.0.28
         run: |
           mkdir -p "$RUNNER_TEMP/blood"
           cd "$RUNNER_TEMP/blood"
-          curl -fsSL --retry 3 https://github.com/anomalyco/blood/releases/download/v0.0.27/blood-0.0.27-linux-x86_64.tar.gz -o blood.tar.gz
-          echo 'cf8ed8424b7a6bf28425c3464ba9f4d4c005bd0a3c424a14df612ece0e28878a  blood.tar.gz' | sha256sum -c -
+          curl -fsSL --retry 3 https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-linux-x86_64.tar.gz -o blood.tar.gz
+          echo '6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b  blood.tar.gz' | sha256sum -c -
           tar xzf blood.tar.gz
           echo "$PWD" >> "$GITHUB_PATH"
       - name: Validate workspace and Compose configuration

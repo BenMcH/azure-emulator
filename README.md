@@ -127,7 +127,7 @@ you set `SERVICEBUS_SESSION_LOCK_MS` separately.
 
 ## Build from source
 
-Run `./azure-emulator` with Blood 0.0.27, Clang and OpenSSL installed, or build the image locally.
+Run `./azure-emulator` with Blood 0.0.28, Clang and OpenSSL installed, or build the image locally.
 
 Build on Linux with Blood, OpenSSL, binutils and Docker. The image uses the build host's
 architecture and runtime libraries. All ports belong to the same executable.
