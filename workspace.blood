@@ -1,4 +1,4 @@
 Workspace {
     members: ["emulator", "httpwire", "queues", "appconfig", "files", "tables", "blob", "servicebus", "keyvault", "cosmos"]
-    toolchain: "0.0.26"
+    toolchain: "0.0.27"
 }

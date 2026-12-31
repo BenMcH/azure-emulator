@@ -17,7 +17,7 @@ accepted but not validated, so disposable development credentials work.
 
 ## Build and run
 
-Requirements: Blood 0.0.26+ on `PATH` (or `BLOOD=/path/to/blood`) and Bash. No
+Requirements: Blood 0.0.27+ on `PATH` (or `BLOOD=/path/to/blood`) and Bash. No
 native FFI or extra libraries are used.
 
 ```sh

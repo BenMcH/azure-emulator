@@ -15,7 +15,7 @@ default address.
 
 ## Build and launch
 
-Requirements: Blood 0.0.26+ on `PATH` (or `BLOOD=/path/to/blood`) and Bash.
+Requirements: Blood 0.0.27+ on `PATH` (or `BLOOD=/path/to/blood`) and Bash.
 No native FFI or extra libraries are used.
 
 Build manually:
