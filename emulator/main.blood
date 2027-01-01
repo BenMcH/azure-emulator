@@ -1,6 +1,6 @@
 namespace emulator
 
-fn serve(mut poll: std.sys.Poller) needs { keyvault.OpenSsl, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+fn serve(mut poll: std.sys.Poller) needs { keyvault.OpenSsl, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
     let config = load_config()?
     let listeners = open_listeners(config, mut poll)?
     let vault = if listeners.keyvault >= 0 {
@@ -50,7 +50,7 @@ fn serve(mut poll: std.sys.Poller) needs { keyvault.OpenSsl, std.sys.Fs, std.sys
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Net, std.sys.Clock } {
+pub fn main() -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Net, std.sys.Clock } {
     try {
         let poll = std.sys.Poll.open()?
         defer { std.sys.Poll.close(mut poll) ?? () }

@@ -11,7 +11,7 @@ The [HTTP transport](../httpwire/httpwire.blood) owns the sockets and buffers.
 
 ## Build and run
 
-Requirements: Blood 0.0.28+ on `PATH` (or `BLOOD=/path/to/blood`) and Bash.
+Requirements: Blood 0.0.30+ on `PATH` (or `BLOOD=/path/to/blood`) and Bash.
 
 ```sh
 bash cosmos/run.sh                       # 127.0.0.1:8081

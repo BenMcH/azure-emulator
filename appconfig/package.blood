@@ -1,5 +1,5 @@
 Package {
     name: "appconfig"
-    entry: "appconfig.main"
-    deps: [Dep { name: "httpwire" }]
+    deps: [Dep { name: "httpwire", allow_ffi: true }]
+    ffi: Ffi {}
 }

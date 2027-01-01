@@ -1,5 +1,5 @@
 Package {
     name: "files"
-    entry: "files.main"
-    deps: [Dep { name: "httpwire" }]
+    deps: [Dep { name: "httpwire", allow_ffi: true }]
+    ffi: Ffi {}
 }

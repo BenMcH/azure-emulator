@@ -942,7 +942,7 @@ pub fn process_inbox(mut server: Server, mut connection: httpwire.Connection) ne
     }
 }
 
-pub fn serve(host_bits: u32, port: u16) needs { std.sys.Poll, std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+pub fn serve(host_bits: u32, port: u16) needs { std.os.Libc, std.sys.Poll, std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
     let state = Server.new()
     let stopped = httpwire.serve(host_bits, port, mut state, { |mut server: Server, mut connection: httpwire.Connection| {
         process_inbox(mut server, mut connection)
@@ -1035,7 +1035,7 @@ pub fn has_help_arg(args: Vec<str>) -> bool {
     false
 }
 
-pub fn run_main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Net, std.sys.Clock } {
+pub fn run_main() -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Net, std.sys.Clock } {
     let args = std.os.args()
     if has_help_arg(args) {
         std.sys.Stdio.write_out("tables emulator (in-memory Azure Table Storage server)\n\nusage: tables [--host ADDR] [--port PORT]\n\nenv: TABLES_HOST (default 127.0.0.1), TABLES_PORT (default 10002)\n") ?? ()

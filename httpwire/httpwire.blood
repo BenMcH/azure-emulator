@@ -45,7 +45,7 @@ fn Step.of(error: std.sys.IoError) -> Step {
     }
 }
 
-fn read_some(fd: i32, mut into: std.bytes.Bytes) -> Step needs { std.sys.Net } {
+fn read_some(fd: i32, mut into: std.bytes.Bytes) -> Step needs { std.os.Libc, std.sys.Net } {
     let file = std.os.from_raw(fd)
     let result: Step = try {
         let count = std.sys.Net.recv_upto(file, mut into, READ_LIMIT)?
@@ -57,7 +57,7 @@ fn read_some(fd: i32, mut into: std.bytes.Bytes) -> Step needs { std.sys.Net } {
     result
 }
 
-fn write_some(fd: i32, outgoing: std.bytes.Bytes, from: u64) -> Step needs { std.sys.Net } {
+fn write_some(fd: i32, outgoing: std.bytes.Bytes, from: u64) -> Step needs { std.os.Libc, std.sys.Net } {
     let file = std.os.from_raw(fd)
     let result: Step = try {
         .Moved { n: std.sys.Net.send_from(file, outgoing, from)? }
@@ -68,7 +68,7 @@ fn write_some(fd: i32, outgoing: std.bytes.Bytes, from: u64) -> Step needs { std
     result
 }
 
-fn close_fd(fd: i32) needs { std.sys.Net } {
+fn close_fd(fd: i32) needs { std.os.Libc, std.sys.Net } {
     let file = std.os.from_raw(fd)
     std.sys.Net.close_quiet(move file)
 }
@@ -94,12 +94,12 @@ fn watch(mut poll: std.sys.Poller, fd: i32, interest: std.sys.Interest) -> bool 
     watch_token(mut poll, fd, fd.to_u64() + 1, interest)
 }
 
-fn cleanup(mut poll: std.sys.Poller, fd: i32) needs { std.sys.Poll, std.sys.Net } {
+fn cleanup(mut poll: std.sys.Poller, fd: i32) needs { std.os.Libc, std.sys.Poll, std.sys.Net } {
     std.sys.Poll.deregister(mut poll, fd) ?? ()
     close_fd(fd)
 }
 
-fn flush(mut poll: std.sys.Poller, fd: i32, mut connection: Connection) -> bool needs { std.sys.Poll, std.sys.Net } {
+fn flush(mut poll: std.sys.Poller, fd: i32, mut connection: Connection) -> bool needs { std.os.Libc, std.sys.Poll, std.sys.Net } {
     let sent: Step = loop (offset: u64 = 0) {
         if offset == connection.outbox.len() {
             break .Moved { n: offset }
@@ -128,7 +128,7 @@ fn flush(mut poll: std.sys.Poller, fd: i32, mut connection: Connection) -> bool 
     }
 }
 
-pub fn accept_all(mut server: Server, mut poll: std.sys.Poller, listener: i32) needs { std.sys.Poll, std.sys.Net } {
+pub fn accept_all(mut server: Server, mut poll: std.sys.Poller, listener: i32) needs { std.os.Libc, std.sys.Poll, std.sys.Net } {
     loop {
         let socket = std.os.from_raw(listener)
         let accepted: Option<std.os.Fd> = try {
@@ -150,7 +150,7 @@ pub fn accept_all(mut server: Server, mut poll: std.sys.Poller, listener: i32) n
 
 /// Returns false only for sockets belonging to another protocol. The handler
 /// borrows one connection. Rearming and closing always stay in this module.
-pub fn handle_client<S>(mut server: Server, mut poll: std.sys.Poller, event: std.sys.PollEvent, mut state: S, process: (mut S, mut Connection) -> ()) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Clock } {
+pub fn handle_client<S>(mut server: Server, mut poll: std.sys.Poller, event: std.sys.PollEvent, mut state: S, process: (mut S, mut Connection) -> ()) -> bool needs { std.os.Libc, std.sys.Poll, std.sys.Net, std.sys.Clock } {
     let client_fd = (event.token.raw - 1).to_i32()
     let .Some(connection) = server.clients.remove(client_fd) else { return false }
     if event.hangup || event.error {
@@ -175,7 +175,7 @@ pub fn handle_client<S>(mut server: Server, mut poll: std.sys.Poller, event: std
     true
 }
 
-fn run<S>(listener: i32, mut poll: std.sys.Poller, mut server: Server, mut state: S, process: (mut S, mut Connection) -> ()) -> std.sys.IoError needs { std.sys.Poll, std.sys.Net, std.sys.Clock } {
+fn run<S>(listener: i32, mut poll: std.sys.Poller, mut server: Server, mut state: S, process: (mut S, mut Connection) -> ()) -> std.sys.IoError needs { std.os.Libc, std.sys.Poll, std.sys.Net, std.sys.Clock } {
     let watched = watch_token(mut poll, listener, LISTENER_TOKEN, std.sys.Interest.of(.Readable))
     if !watched {
         return std.sys.io(std.sys.IoKind.Invalid, "listener")
@@ -203,7 +203,7 @@ fn run<S>(listener: i32, mut poll: std.sys.Poller, mut server: Server, mut state
     }
 }
 
-pub fn serve<S>(host_bits: u32, port: u16, mut state: S, process: (mut S, mut Connection) -> ()) -> std.sys.IoError needs { std.sys.Poll, std.sys.Net, std.sys.Clock } {
+pub fn serve<S>(host_bits: u32, port: u16, mut state: S, process: (mut S, mut Connection) -> ()) -> std.sys.IoError needs { std.os.Libc, std.sys.Poll, std.sys.Net, std.sys.Clock } {
     let address = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(host_bits), port)
     let listener = try {
         std.sys.Net.listen(address, std.sys.ListenOptions { reuse_addr: true })?

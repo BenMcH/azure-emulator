@@ -930,7 +930,7 @@ pub fn process_inbox(mut server: Server, mut connection: httpwire.Connection) ne
     }
 }
 
-pub fn serve(host_bits: u32, port: u16) needs { std.sys.Poll, std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+pub fn serve(host_bits: u32, port: u16) needs { std.os.Libc, std.sys.Poll, std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
     let state = Server.new()
     let stopped = httpwire.serve(host_bits, port, mut state, { |mut server: Server, mut connection: httpwire.Connection| {
         process_inbox(mut server, mut connection)
@@ -966,7 +966,7 @@ pub fn configured_host() -> u32 needs { std.sys.Env } {
     std.sys.Ipv4Addr.bits(ip)
 }
 
-pub fn run_main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Net, std.sys.Clock } {
+pub fn run_main() -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Net, std.sys.Clock } {
     let port = configured_port()
     if port == 0 {
         std.sys.Stdio.eprintln("cosmos: COSMOS_PORT must be 1 to 65535")

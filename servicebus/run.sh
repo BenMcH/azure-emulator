@@ -29,7 +29,7 @@ elif [[ -n "$(find "$ROOT" -maxdepth 1 -name '*.blood' -newer "$BIN" -print -qui
 fi
 if [[ "$needs_build" == "1" ]]; then
   mkdir -p "$ROOT/build"
-  "$BLOOD" build --frozen -o "$BIN" >/dev/null
+  "$BLOOD" build servicebus.main --frozen -o "$BIN" >/dev/null
 fi
 
 exec "$BIN" "$@"

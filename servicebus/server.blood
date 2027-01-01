@@ -60,14 +60,14 @@ fn new_conn(raw: i32, id: u64) -> Conn {
     }
 }
 
-fn fd_recv(raw: i32, mut buf: std.bytes.Bytes, max: u64) -> u64 needs { std.sys.Net } {
+fn fd_recv(raw: i32, mut buf: std.bytes.Bytes, max: u64) -> u64 needs { std.os.Libc, std.sys.Net } {
     let fd = std.os.from_raw(raw)
     let r = std.sys.Net.recv_upto(fd, mut buf, max) ?? 0u64
     let back = std.os.into_raw(move fd)
     r
 }
 
-fn fd_send(raw: i32, tx: std.bytes.Bytes, from: u64) -> u64 needs { std.sys.Net } {
+fn fd_send(raw: i32, tx: std.bytes.Bytes, from: u64) -> u64 needs { std.os.Libc, std.sys.Net } {
     let fd = std.os.from_raw(raw)
     let r = std.sys.Net.send_from(fd, tx, from) ?? 0u64
     let back = std.os.into_raw(move fd)
@@ -1266,7 +1266,7 @@ fn process_conn_buffer(mut c: Conn, mut b: Broker) {
 
 // ---- Event loop -----------------------------------------------------------
 
-fn flush_conn(mut c: Conn) needs { std.sys.Net } {
+fn flush_conn(mut c: Conn) needs { std.os.Libc, std.sys.Net } {
     if c.outpos < c.outbuf.len() {
         let n = fd_send(c.raw, c.outbuf, c.outpos)
         c.outpos = c.outpos + n
@@ -1291,7 +1291,7 @@ pub fn Server.new_with(lock_ms: i64, session_lock_ms: i64) -> Server {
     Server { b: new_broker_with(lock_ms, session_lock_ms), conns: Vec.new<Conn>(), next_conn_id: 1u64 }
 }
 
-pub fn accept_all(mut s: Server, mut poller: std.sys.Poller, fd: i32) needs { std.sys.Net, std.sys.Poll } {
+pub fn accept_all(mut s: Server, mut poller: std.sys.Poller, fd: i32) needs { std.os.Libc, std.sys.Net, std.sys.Poll } {
     let listener = std.os.from_raw(fd)
     while true {
         let cfd = std.sys.Net.accept_nonblocking(listener) ?? { break }
@@ -1305,7 +1305,7 @@ pub fn accept_all(mut s: Server, mut poller: std.sys.Poller, fd: i32) needs { st
     let _ = std.os.into_raw(move listener)
 }
 
-pub fn on_client(mut s: Server, raw: u64) needs { std.sys.Net, std.sys.Clock } {
+pub fn on_client(mut s: Server, raw: u64) needs { std.os.Libc, std.sys.Net, std.sys.Clock } {
     let i: u64 = 0
     while i < s.conns.len() {
         if s.conns[i].raw.to_u64() + 1 == raw && !s.conns[i].closed {
@@ -1339,7 +1339,7 @@ pub fn poll_timeout(s: Server) -> Option<u64> needs { std.sys.Clock } {
     .Some((deadline - now).to_u64() * 1000000u64)
 }
 
-pub fn pump(mut server: Server, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+pub fn pump(mut server: Server, mut poller: std.sys.Poller) needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     if server.conns.len() == 0 && server.b.scheduled.len() == 0 && server.b.next_expiry == 0 { return }
     let now_ms = std.time.wall_ns() / 1000000i64
     touch(mut server.b, now_ms)
@@ -1373,7 +1373,7 @@ pub fn pump(mut server: Server, mut poller: std.sys.Poller) needs { std.sys.Net,
     }
 }
 
-fn run_server(listener: std.os.Fd, lock_ms: i64, session_lock_ms: i64) needs { std.sys.Host } {
+fn run_server(listener: std.os.Fd, lock_ms: i64, session_lock_ms: i64) needs { std.os.Libc, std.sys.Host } {
     std.sys.Net.set_nonblocking(listener, true) ?? ()
     let poller = std.sys.Poll.open() ?? { return }
     let fd = listener.borrow().raw_fd()

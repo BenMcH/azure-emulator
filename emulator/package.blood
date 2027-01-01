@@ -1,15 +1,16 @@
 Package {
     name: "emulator"
     entry: "emulator.main"
+    ffi: Ffi {}
     deps: [
-        Dep { name: "httpwire" }
-        Dep { name: "queues" }
-        Dep { name: "appconfig" }
-        Dep { name: "files" }
-        Dep { name: "tables" }
-        Dep { name: "blob" }
-        Dep { name: "servicebus" }
+        Dep { name: "httpwire", allow_ffi: true }
+        Dep { name: "queues", allow_ffi: true }
+        Dep { name: "appconfig", allow_ffi: true }
+        Dep { name: "files", allow_ffi: true }
+        Dep { name: "tables", allow_ffi: true }
+        Dep { name: "blob", allow_ffi: true }
+        Dep { name: "servicebus", allow_ffi: true }
         Dep { name: "keyvault", allow_ffi: true }
-        Dep { name: "cosmos" }
+        Dep { name: "cosmos", allow_ffi: true }
     ]
 }

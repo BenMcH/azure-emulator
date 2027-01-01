@@ -61,7 +61,7 @@ certificate is a self-signed CA for `127.0.0.1`/`localhost`, so
 
 Requirements:
 
-- Linux with Blood (tested with 0.0.28) and its Clang toolchain; Bash 4.3+ and `find` for `run.sh`.
+- Linux with Blood (tested with 0.0.30) and its Clang toolchain; Bash 4.3+ and `find` for `run.sh`.
 - System OpenSSL shared library at runtime (`libssl.so.4`, `.so.3`, `.so.1.1`, or unversioned
   `libssl.so`; loaded dynamically by `tls_shim.c`). No OpenSSL headers or `-dev` package are needed
   to build, because the tiny shim resolves the standard OpenSSL C symbols with `dlsym`.
@@ -74,7 +74,7 @@ Build manually from this directory:
 blood build keyvault.main --release --opt=z -o .build/keyvault
 ```
 
-The resulting binary is **464,712 bytes (~454 KiB)** with Blood 0.0.28 on x86-64 Linux (default
+The resulting binary is **329,408 bytes (~322 KiB)** with Blood 0.0.30 on x86-64 Linux (default
 `blood build` without size optimisation is larger). It dynamically links only `libdl` and
 `libc`; OpenSSL is loaded from the system at startup. The old Python TLS proxy is gone.
 
